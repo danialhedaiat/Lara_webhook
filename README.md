@@ -1,18 +1,41 @@
 # Lara Webhook
 
-FastAPI service foundation for synchronizing WooCommerce orders with Rahkaran.
+FastAPI receives signed WooCommerce order webhooks, queues them in RabbitMQ through Celery, and a worker creates the corresponding Rahkaran invoice. After Rahkaran confirms success, the worker changes the matching legacy WooCommerce order status in `wp_posts` to `wc-completed`.
 
-## Local development
+The service maps existing tables only. It never creates or migrates database tables.
 
-1. Copy `.env.example` to `.env`. Set `DATABASE_URL` to the local MySQL database containing the existing WordPress backup, and configure the Rahkaran credentials.
-2. Do not create or migrate database tables. The service uses the existing WordPress tables.
-3. Install and run:
+## Configure
 
-   ```powershell
-   py -3.12 -m venv .venv
-   .\.venv\Scripts\Activate.ps1
-   python -m pip install -e ".[dev]"
-   uvicorn app.main:app --reload --host 127.0.0.1 --port 8001
-   ```
+1. Copy `.env.example` to `.env` and set the real Rahkaran credentials, webhook secret, RabbitMQ connection fields, and MySQL connection fields.
+2. The MySQL account needs `SELECT` on `wp_posts` and `UPDATE` on `wp_posts.post_status`. No schema privileges are needed.
+3. Point `DB_HOST`/`DB_NAME` at the database that must receive the status update. A static backup only updates that local copy; it does not change the live store.
+4. Make the FastAPI endpoint reachable from WooCommerce over HTTPS. In WooCommerce, create an order-created and/or order-updated webhook for `/webhooks/woocommerce/orders` and use the same secret as `WOOCOMMERCE_WEBHOOK_SECRET`.
+5. Set `RABBITMQ_VHOST` to a vhost that exists and is accessible to `RABBITMQ_USERNAME`.
 
-The API routes and Celery worker are not wired up yet.
+When the app runs in a container but MySQL or RabbitMQ runs on the Windows host, set the corresponding host to `host.docker.internal`. If all services share a Docker network, use their service/container DNS names instead.
+
+## Run locally
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -e .
+uvicorn app.main:app --reload --host 127.0.0.1 --port 8001
+```
+
+In another terminal, start the worker (Windows uses Celery's `solo` pool):
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+celery -A app.tasks.celery_app:celery_app worker --loglevel=INFO --pool=solo
+```
+
+## Current order mapping
+
+The worker reads the WooCommerce order JSON from the webhook. It finds or creates the Rahkaran customer using the billing phone, resolves products by WooCommerce SKU, asks Rahkaran to calculate the invoice policy, and saves through the existing ESales invoice endpoint. The price multiplier defaults to `10`, matching the current Lara Laravel integration; change it if the store's configured currency requires another conversion.
+
+If a line has no SKU, a Rahkaran product/unit cannot be found, the order is absent from `wp_posts`, or Rahkaran's calculated total differs from the WooCommerce total beyond the configured tolerance, the worker fails and leaves the WooCommerce status unchanged. Shipping/tax reconciliation and the full set of special coupon/voucher rules from the Laravel integration still need porting.
+
+Idempotency is not implemented yet. RabbitMQ/Celery can redeliver a task after a worker interruption, so a Rahkaran invoice could be created twice if the interruption happens after invoice creation but before the WordPress status update. Do not use this for live orders until an idempotency key/check is added.
+
+Direct SQL status updates bypass WordPress/WooCommerce status-change hooks. The worker currently changes only `wp_posts.post_status` as requested.
