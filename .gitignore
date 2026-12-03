@@ -222,3 +222,6 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 .idea/
+database.pdf
+wp_wc_orders.pdf
+wp_posts.pdf
