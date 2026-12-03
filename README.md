@@ -39,3 +39,13 @@ If a line has no SKU, a Rahkaran product/unit cannot be found, the order is abse
 Idempotency is not implemented yet. RabbitMQ/Celery can redeliver a task after a worker interruption, so a Rahkaran invoice could be created twice if the interruption happens after invoice creation but before the WordPress status update. Do not use this for live orders until an idempotency key/check is added.
 
 Direct SQL status updates bypass WordPress/WooCommerce status-change hooks. The worker currently changes only `wp_posts.post_status` as requested.
+## Docker Compose from the parent directory
+
+From `D:\workspace\Lara`, copy `.env.example` to `.env` inside `Lara_webhook`, set the passwords, then run:
+
+```powershell
+docker compose --env-file .\Lara_webhook\.env up -d --build
+```
+
+The API is available locally at `http://127.0.0.1:8001`, MySQL at `127.0.0.1:3307`, RabbitMQ at `127.0.0.1:5673`, and the RabbitMQ management UI at `http://127.0.0.1:15673`. Restore `h415632_larastores.sql` manually into the database named by `DB_NAME`; Compose does not import the dump automatically. MySQL and RabbitMQ data persist in named volumes.
+
