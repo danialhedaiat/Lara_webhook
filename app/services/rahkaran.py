@@ -1,5 +1,7 @@
 import json
 import re
+import threading
+from collections.abc import Iterator
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -50,15 +52,21 @@ def _normalize_mobile(value: Any) -> str:
 
 
 class RahkaranClient:
-    def __init__(self) -> None:
+    PRODUCTS_PATH = "/Retail/Api/Structure/ProductService.svc/GetProducts"
+    PRODUCT_BY_BARCODE_PATH = "/Retail/Api/Structure/ProductService.svc/getProductByBarcode"
+    REMAINING_QUANTITY_PATH = "/Retail/Api/DocumentStructure/StoreService.svc/GetRemainingQuantityInfo"
+
+    def __init__(self, timeout: float = 30.0) -> None:
         self.base_url = settings.rahkaran_base_url.rstrip("/")
         self.authentication_url = self.base_url + "/Services/Framework/AuthenticationService.svc"
         self.retail_url = self.base_url + "/Services/Retail/ESales.svc"
         self.cashier_url = self.base_url + "/Retail/CashRegisterManagement/Services/RetailAuthenticationServices.svc"
         self.http = httpx.Client(
-            timeout=httpx.Timeout(30.0, connect=5.0),
+            timeout=httpx.Timeout(timeout, connect=5.0),
             follow_redirects=False,
         )
+        self._login_lock = threading.Lock()
+        self._login_generation = 0
 
     def close(self) -> None:
         self.http.close()
@@ -99,6 +107,72 @@ class RahkaranClient:
         cashier_response.raise_for_status()
         current_cashier = self.http.get(self.cashier_url + "/GetCurrentCashierCashRegister")
         current_cashier.raise_for_status()
+
+    def login(self) -> None:
+        with self._login_lock:
+            self._login()
+            self._login_generation += 1
+
+    def _read(self, path: str, params: dict[str, Any]) -> Any:
+        """GET a Retail API read endpoint and return its ``result``.
+
+        Logs in again once when the session has expired (HTTP 401/403, or an
+        HTML login page instead of JSON), so long sync runs survive a timeout.
+        """
+        for attempt in (1, 2):
+            generation = self._login_generation
+            response = self.http.get(self.base_url + path, params=params)
+            expired = response.status_code in (401, 403) or (
+                response.status_code == 200
+                and "json" not in response.headers.get("content-type", "").lower()
+                and response.content.lstrip()[:1] == b"<"
+            )
+            if expired and attempt == 1:
+                with self._login_lock:
+                    # Another thread may have logged in already while we waited.
+                    if generation == self._login_generation:
+                        self._login()
+                        self._login_generation += 1
+                continue
+            body = _json_response(response)
+            if not isinstance(body, dict):
+                raise RahkaranError(f"Unexpected Rahkaran response from {path}")
+            return body.get("result")
+        raise RahkaranError(f"Rahkaran session could not be renewed for {path}")
+
+    def iter_products(self, page_size: int = 500) -> Iterator[dict[str, Any]]:
+        """Every retail product (productId, productNumber=barcode, fee in pre-VAT rial)."""
+        page = 1
+        while True:
+            items = self._read(self.PRODUCTS_PATH, {"input": "", "page": page, "count": page_size})
+            if not isinstance(items, list):
+                raise RahkaranError("Rahkaran GetProducts did not return a list")
+            for item in items:
+                if isinstance(item, dict):
+                    yield item
+            if len(items) < page_size:
+                return
+            page += 1
+
+    def get_product_by_barcode(self, barcode: str) -> dict[str, Any] | None:
+        result = self._read(self.PRODUCT_BY_BARCODE_PATH, {"barcode": barcode, "page": 1, "count": 5})
+        # Seen as {"product": {...}}; tolerate a plain list as well.
+        if isinstance(result, dict):
+            product = result.get("product")
+        elif isinstance(result, list) and result:
+            product = result[0]
+        else:
+            product = None
+        return product if isinstance(product, dict) and product.get("productId") else None
+
+    def get_remaining_quantities(self, product_id: int) -> list[dict[str, Any]]:
+        """Per-store stock rows: StoreID, StoreName, RemainingQuantity (may be null)."""
+        result = self._read(self.REMAINING_QUANTITY_PATH, {"productId": product_id})
+        if result is None:
+            return []
+        if not isinstance(result, list):
+            raise RahkaranError("Rahkaran GetRemainingQuantityInfo did not return a list")
+        return [row for row in result if isinstance(row, dict)]
 
     def _find_or_create_customer(self, order: dict[str, Any]) -> int:
         billing = order.get("billing") or {}

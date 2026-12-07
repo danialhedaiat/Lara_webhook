@@ -39,6 +39,25 @@ If a line has no SKU, a Rahkaran product/unit cannot be found, the order is abse
 Idempotency is not implemented yet. RabbitMQ/Celery can redeliver a task after a worker interruption, so a Rahkaran invoice could be created twice if the interruption happens after invoice creation but before the WordPress status update. Do not use this for live orders until an idempotency key/check is added.
 
 Direct SQL status updates bypass WordPress/WooCommerce status-change hooks. The worker currently changes only `wp_posts.post_status` as requested.
+## Rahkaran stock and price sync
+
+`app/services/stock_sync.py` keeps WooCommerce stock (and optionally regular prices) in line with Rahkaran. The `lara_sync` Compose service runs it: a Celery worker on the `rahkaran_sync` queue with an embedded beat, separate from the order worker.
+
+- **stock** (every `SYNC_STOCK_INTERVAL_SECONDS`, default 180): for every published product/variation with a SKU and managed stock, reads `GetRemainingQuantityInfo` and sums the stores in `SYNC_STOCK_STORE_IDS` (default `RAHKARAN_INVENTORY_ID`). Negative quantities count as 0; failed lookups are skipped, never zeroed. About 75 s for ~6,000 products.
+- **catalog** (every `SYNC_CATALOG_INTERVAL_SECONDS`, default 900): reads all Rahkaran products (`GetProducts`), caches barcode → productId in `SYNC_STATE_DIR`, and with `SYNC_PRICES=true` sets `regular_price = fee × (1 + SYNC_VAT_RATE) ÷ RAHKARAN_AMOUNT_MULTIPLIER`. Changes larger than `SYNC_MAX_PRICE_CHANGE_RATIO` are skipped and reported. Sale prices are never touched.
+
+The site SKU is the Rahkaran barcode. Rahkaran handles one request per session at a time, so the sync logs in `SYNC_RAHKARAN_SESSIONS` sessions and spreads the requests over them.
+
+Writes go through the WooCommerce REST API (batch endpoints) so WooCommerce updates stock status and its caches. Nothing is written unless `SYNC_APPLY=true` and `WOOCOMMERCE_CONSUMER_KEY`/`WOOCOMMERCE_CONSUMER_SECRET` are set (WooCommerce → Settings → Advanced → REST API, Read/Write). Each run logs a report and writes it to `SYNC_STATE_DIR/last_<job>.json`.
+
+Run one job by hand (dry-run unless `--apply`):
+
+```powershell
+docker compose --env-file .\Lara_webhook\.env run --rm lara_sync python -m app.services.stock_sync stock
+```
+
+Price sync is off by default: about 2,350 products' Rahkaran fees imply 9% VAT and about 3,500 imply 10%, and the product record has no tax field, so a single `SYNC_VAT_RATE` would misprice one group.
+
 ## Docker Compose from the parent directory
 
 From `D:\workspace\Lara`, copy `.env.example` to `.env` inside `Lara_webhook`, set the passwords, then run:
