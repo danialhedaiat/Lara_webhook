@@ -1,7 +1,7 @@
 """Rahkaran -> WooCommerce stock and price sync.
 
-Two jobs, both driven by Celery beat (``app/tasks/sync.py``); the Rahkaran calls are
-the ones the previous Laravel integration used (``ShopsSyncController``):
+Two jobs, both driven by Celery beat (``app/tasks/sync.py``), reading Rahkaran's
+ESales services:
 
 * stock: for every published WooCommerce product/variation with a SKU and managed
   stock, reads ESales ``/remainings`` for the stores in ``SYNC_STOCK_STORE_IDS``
@@ -38,10 +38,11 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from sqlalchemy import text
-from sqlalchemy.orm import Session
+from sqlalchemy import and_, func, select
+from sqlalchemy.orm import Session, aliased
 
 from app.core.config import settings
+from app.models.wordpress import WordPressPost, WordPressPostMeta
 from app.services.rahkaran import RahkaranClient, RahkaranError
 from app.services.wc_db_writer import apply_updates
 
@@ -109,7 +110,7 @@ def stock_store_ids() -> list[int]:
 def sum_remainings(rows: Iterable[dict[str, Any]]) -> dict[int, int]:
     """productId -> whole units summed over the returned stores, never below 0.
 
-    Stores are summed before clamping, as the Laravel sync did: a negative store
+    Stores are summed before clamping: a negative store
     (oversold) reduces what the other store can offer.
     """
     totals: dict[int, Decimal] = defaultdict(Decimal)
@@ -181,50 +182,72 @@ def chunks(items: list[Any], size: int) -> list[list[Any]]:
 
 # --- site (WordPress DB) ------------------------------------------------------
 
-SITE_PRODUCTS_SQL = text(
-    """
-    SELECT p.ID AS id, p.post_parent AS parent_id, p.post_type AS post_type,
-           TRIM(sku.meta_value) AS sku, ms.meta_value AS manage_stock, st.meta_value AS stock,
-           rp.meta_value AS regular_price, sp.meta_value AS sale_price, bo.meta_value AS backorders
-    FROM wp_posts p
-    JOIN wp_postmeta sku ON sku.post_id = p.ID AND sku.meta_key = '_sku'
-    LEFT JOIN wp_postmeta ms ON ms.post_id = p.ID AND ms.meta_key = '_manage_stock'
-    LEFT JOIN wp_postmeta st ON st.post_id = p.ID AND st.meta_key = '_stock'
-    LEFT JOIN wp_postmeta rp ON rp.post_id = p.ID AND rp.meta_key = '_regular_price'
-    LEFT JOIN wp_postmeta sp ON sp.post_id = p.ID AND sp.meta_key = '_sale_price'
-    LEFT JOIN wp_postmeta bo ON bo.post_id = p.ID AND bo.meta_key = '_backorders'
-    WHERE p.post_type IN ('product', 'product_variation')
-      AND p.post_status IN ('publish', 'private')
-      AND TRIM(sku.meta_value) <> ''
-    """
-)
+PRODUCT_TYPES = ("product", "product_variation")
+VISIBLE_STATUSES = ("publish", "private")
 
-PARENTS_SQL = text(
-    """
-    SELECT DISTINCT post_parent FROM wp_posts
-    WHERE post_type = 'product_variation' AND post_status IN ('publish', 'private')
-    """
-)
+
+def _meta(key: str):
+    """An aliased ``wp_postmeta`` row for ``key`` and its join condition to ``WordPressPost``."""
+    alias = aliased(WordPressPostMeta)
+    return alias, and_(alias.post_id == WordPressPost.id, alias.meta_key == key)
+
 
 def load_site_products(session: Session) -> list[SiteProduct]:
+    sku, sku_on = _meta("_sku")
+    manage, manage_on = _meta("_manage_stock")
+    stock, stock_on = _meta("_stock")
+    regular, regular_on = _meta("_regular_price")
+    sale, sale_on = _meta("_sale_price")
+    backorders, backorders_on = _meta("_backorders")
+    query = (
+        select(
+            WordPressPost.id,
+            WordPressPost.post_parent,
+            WordPressPost.post_type,
+            func.trim(sku.meta_value).label("sku"),
+            manage.meta_value.label("manage_stock"),
+            stock.meta_value.label("stock"),
+            regular.meta_value.label("regular_price"),
+            sale.meta_value.label("sale_price"),
+            backorders.meta_value.label("backorders"),
+        )
+        .join(sku, sku_on)
+        .outerjoin(manage, manage_on)
+        .outerjoin(stock, stock_on)
+        .outerjoin(regular, regular_on)
+        .outerjoin(sale, sale_on)
+        .outerjoin(backorders, backorders_on)
+        .where(
+            WordPressPost.post_type.in_(PRODUCT_TYPES),
+            WordPressPost.post_status.in_(VISIBLE_STATUSES),
+            func.trim(sku.meta_value) != "",
+        )
+    )
     products = []
-    for row in session.execute(SITE_PRODUCTS_SQL).mappings():
-        stock = to_decimal(row["stock"])
+    for row in session.execute(query):
+        stock_value = to_decimal(row.stock)
         products.append(
             SiteProduct(
-                id=int(row["id"]),
-                parent_id=int(row["parent_id"]),
-                post_type=row["post_type"],
-                sku=str(row["sku"]),
-                manage_stock=row["manage_stock"] == "yes",
-                stock=int(stock) if stock is not None else None,
-                regular_price=to_decimal(row["regular_price"]),
-                sale_price=to_decimal(row["sale_price"]),
-                backorders=row["backorders"] or "no",
+                id=int(row.id),
+                parent_id=int(row.post_parent),
+                post_type=row.post_type,
+                sku=str(row.sku),
+                manage_stock=row.manage_stock == "yes",
+                stock=int(stock_value) if stock_value is not None else None,
+                regular_price=to_decimal(row.regular_price),
+                sale_price=to_decimal(row.sale_price),
+                backorders=row.backorders or "no",
             )
         )
-    parents = {int(r[0]) for r in session.execute(PARENTS_SQL)}
-    return drop_variable_parents(products, parents)
+    parents = session.scalars(
+        select(WordPressPost.post_parent)
+        .where(
+            WordPressPost.post_type == "product_variation",
+            WordPressPost.post_status.in_(VISIBLE_STATUSES),
+        )
+        .distinct()
+    )
+    return drop_variable_parents(products, {int(p) for p in parents})
 
 
 # --- Rahkaran -------------------------------------------------------------------

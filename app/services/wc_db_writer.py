@@ -1,7 +1,7 @@
 """Bulk-write stock and prices straight into the WooCommerce tables with SQLAlchemy.
 
 Mirrors what WooCommerce itself keeps in step when a product's stock or price
-changes (and what the previous Laravel ``WooCommerceDirectDbService`` wrote):
+changes:
 
 * ``wp_postmeta``: ``_stock``, ``_stock_status``, ``_regular_price``, ``_sale_price``,
   ``_price`` (active price) and, when sale prices are synced, the sale date range.
@@ -23,10 +23,19 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import bindparam, text
+from sqlalchemy import case, delete, func, insert, select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.models.wordpress import (
+    WooCommerceProductLookup,
+    WordPressOption,
+    WordPressPost,
+    WordPressPostMeta,
+    WordPressTerm,
+    WordPressTermRelationship,
+    WordPressTermTaxonomy,
+)
 
 CHUNK_SIZE = 500
 
@@ -71,8 +80,8 @@ def number(value: Decimal | int | None) -> str:
 def target_states(updates: Iterable[Any]) -> list[ProductState]:
     """Fold ``stock_sync.Update`` objects into one target state per product."""
     by_id: dict[int, dict[str, Any]] = {}
-    for update in updates:
-        product = update.product
+    for change in updates:
+        product = change.product
         state = by_id.setdefault(
             product.id,
             {
@@ -84,8 +93,8 @@ def target_states(updates: Iterable[Any]) -> list[ProductState]:
                 "price_changed": False,
             },
         )
-        state[update.field] = update.new
-        state["stock_changed" if update.field == "stock_quantity" else "price_changed"] = True
+        state[change.field] = change.new
+        state["stock_changed" if change.field == "stock_quantity" else "price_changed"] = True
     return [
         ProductState(
             id=s["product"].id,
@@ -130,55 +139,48 @@ def lookup_values(state: ProductState) -> dict[str, Any]:
     return values
 
 
-# --- SQL helpers -------------------------------------------------------------------
+# --- writes, all through the models in app/models/wordpress.py ------------------------
 
 
-def case_update(
-    session: Session, table: str, key: str, column: str, values: dict[int, Any], where: str = "", params: dict | None = None
-) -> None:
-    """``UPDATE table SET column = CASE key WHEN id THEN value ... END WHERE key IN (...)``."""
+def case_update(session: Session, key: Any, column: Any, values: dict[int, Any], *where: Any) -> None:
+    """One ``UPDATE ... SET column = CASE key WHEN id THEN value ... END WHERE key IN (...)``."""
     if not values:
         return
-    binds: dict[str, Any] = dict(params or {})
-    whens = []
-    for index, (row_id, value) in enumerate(values.items()):
-        binds[f"i{index}"] = row_id
-        binds[f"v{index}"] = value
-        whens.append(f"WHEN :i{index} THEN :v{index}")
-    binds["ids"] = list(values)
-    statement = text(
-        f"UPDATE {table} SET {column} = CASE {key} {' '.join(whens)} ELSE {column} END "
-        f"WHERE {key} IN :ids {where}"
-    ).bindparams(bindparam("ids", expanding=True))
-    session.execute(statement, binds)
+    statement = (
+        update(column.class_)
+        .where(key.in_(list(values)), *where)
+        .values({column.key: case(values, value=key, else_=column)})
+        .execution_options(synchronize_session=False)
+    )
+    session.execute(statement)
 
 
 def write_meta(session: Session, meta: dict[int, dict[str, str]]) -> None:
-    """Set postmeta values: CASE-update existing rows (all duplicates), insert missing ones."""
+    """Set postmeta values: CASE-update existing rows (every duplicate), insert missing ones."""
     by_key: dict[str, dict[int, str]] = {}
     for post_id, values in meta.items():
-        for key, value in values.items():
-            by_key.setdefault(key, {})[post_id] = value
-    for key, values in by_key.items():
-        existing = {
-            int(r[0])
-            for r in session.execute(
-                text("SELECT DISTINCT post_id FROM wp_postmeta WHERE meta_key = :k AND post_id IN :ids").bindparams(
-                    bindparam("ids", expanding=True)
-                ),
-                {"k": key, "ids": list(values)},
+        for meta_key, value in values.items():
+            by_key.setdefault(meta_key, {})[post_id] = value
+    for meta_key, values in by_key.items():
+        existing = set(
+            session.scalars(
+                select(WordPressPostMeta.post_id)
+                .where(WordPressPostMeta.meta_key == meta_key, WordPressPostMeta.post_id.in_(list(values)))
+                .distinct()
             )
-        }
-        case_update(
-            session, "wp_postmeta", "post_id", "meta_value",
-            {i: v for i, v in values.items() if i in existing},
-            where="AND meta_key = :k", params={"k": key},
         )
-        missing = [{"p": i, "k": key, "v": v} for i, v in values.items() if i not in existing]
+        case_update(
+            session,
+            WordPressPostMeta.post_id,
+            WordPressPostMeta.meta_value,
+            {i: v for i, v in values.items() if i in existing},
+            WordPressPostMeta.meta_key == meta_key,
+        )
+        missing = [
+            {"post_id": i, "meta_key": meta_key, "meta_value": v} for i, v in values.items() if i not in existing
+        ]
         if missing:
-            session.execute(
-                text("INSERT INTO wp_postmeta (post_id, meta_key, meta_value) VALUES (:p, :k, :v)"), missing
-            )
+            session.execute(insert(WordPressPostMeta), missing)
 
 
 def write_lookup(session: Session, rows: dict[int, dict[str, Any]]) -> None:
@@ -187,18 +189,20 @@ def write_lookup(session: Session, rows: dict[int, dict[str, Any]]) -> None:
         for column, value in values.items():
             by_column.setdefault(column, {})[product_id] = value
     for column, values in by_column.items():
-        case_update(session, "wp_wc_product_meta_lookup", "product_id", column, values)
+        case_update(
+            session,
+            WooCommerceProductLookup.product_id,
+            getattr(WooCommerceProductLookup, column),
+            values,
+        )
 
 
 def outofstock_term(session: Session) -> int | None:
-    row = session.execute(
-        text(
-            "SELECT tt.term_taxonomy_id FROM wp_terms t "
-            "JOIN wp_term_taxonomy tt ON tt.term_id = t.term_id "
-            "WHERE tt.taxonomy = 'product_visibility' AND t.slug = 'outofstock'"
-        )
-    ).first()
-    return int(row[0]) if row else None
+    return session.scalar(
+        select(WordPressTermTaxonomy.term_taxonomy_id)
+        .join(WordPressTerm, WordPressTerm.term_id == WordPressTermTaxonomy.term_id)
+        .where(WordPressTermTaxonomy.taxonomy == "product_visibility", WordPressTerm.slug == "outofstock")
+    )
 
 
 def write_visibility(session: Session, statuses: dict[int, str], term_id: int | None) -> None:
@@ -209,46 +213,55 @@ def write_visibility(session: Session, statuses: dict[int, str], term_id: int | 
     back = [i for i, s in statuses.items() if s != "outofstock"]
     if out:
         session.execute(
-            text(
-                "INSERT IGNORE INTO wp_term_relationships (object_id, term_taxonomy_id, term_order) "
-                "VALUES (:o, :t, 0)"
-            ),
-            [{"o": i, "t": term_id} for i in out],
+            insert(WordPressTermRelationship)
+            .prefix_with("IGNORE", dialect="mysql")
+            .prefix_with("OR IGNORE", dialect="sqlite"),
+            [{"object_id": i, "term_taxonomy_id": term_id, "term_order": 0} for i in out],
         )
     if back:
         session.execute(
-            text("DELETE FROM wp_term_relationships WHERE term_taxonomy_id = :t AND object_id IN :ids").bindparams(
-                bindparam("ids", expanding=True)
-            ),
-            {"t": term_id, "ids": back},
+            delete(WordPressTermRelationship)
+            .where(
+                WordPressTermRelationship.term_taxonomy_id == term_id,
+                WordPressTermRelationship.object_id.in_(back),
+            )
+            .execution_options(synchronize_session=False)
         )
+    # Same rule as WordPress' _update_post_term_count: published objects only.
+    published = (
+        select(func.count())
+        .select_from(WordPressTermRelationship)
+        .join(WordPressPost, WordPressPost.id == WordPressTermRelationship.object_id)
+        .where(WordPressTermRelationship.term_taxonomy_id == term_id, WordPressPost.post_status == "publish")
+        .scalar_subquery()
+    )
     session.execute(
-        text(
-            # Same rule as WordPress' _update_post_term_count: published objects only.
-            "UPDATE wp_term_taxonomy SET count = "
-            "(SELECT COUNT(*) FROM wp_term_relationships r JOIN wp_posts p ON p.ID = r.object_id "
-            "WHERE r.term_taxonomy_id = :t AND p.post_status = 'publish') "
-            "WHERE term_taxonomy_id = :t"
-        ),
-        {"t": term_id},
+        update(WordPressTermTaxonomy)
+        .where(WordPressTermTaxonomy.term_taxonomy_id == term_id)
+        .values(count=published)
+        .execution_options(synchronize_session=False)
     )
 
 
-PARENT_AGGREGATES_SQL = text(
-    """
-    SELECT v.post_parent,
-           MIN(NULLIF(l.min_price, 0)) AS min_price,
-           MAX(NULLIF(l.max_price, 0)) AS max_price,
-           MAX(l.onsale = 1) AS onsale,
-           MAX(l.stock_status = 'instock') AS instock,
-           MAX(l.stock_status = 'onbackorder') AS onbackorder
-    FROM wp_posts v
-    JOIN wp_wc_product_meta_lookup l ON l.product_id = v.ID
-    WHERE v.post_type = 'product_variation' AND v.post_status IN ('publish', 'private')
-      AND v.post_parent IN :ids
-    GROUP BY v.post_parent
-    """
-).bindparams(bindparam("ids", expanding=True))
+def _parent_aggregates(session: Session, parent_ids: set[int]):
+    lookup = WooCommerceProductLookup
+    return session.execute(
+        select(
+            WordPressPost.post_parent,
+            func.min(func.nullif(lookup.min_price, 0)).label("min_price"),
+            func.max(func.nullif(lookup.max_price, 0)).label("max_price"),
+            func.max(case((lookup.onsale == 1, 1), else_=0)).label("onsale"),
+            func.max(case((lookup.stock_status == "instock", 1), else_=0)).label("instock"),
+            func.max(case((lookup.stock_status == "onbackorder", 1), else_=0)).label("onbackorder"),
+        )
+        .join(lookup, lookup.product_id == WordPressPost.id)
+        .where(
+            WordPressPost.post_type == "product_variation",
+            WordPressPost.post_status.in_(("publish", "private")),
+            WordPressPost.post_parent.in_(sorted(parent_ids)),
+        )
+        .group_by(WordPressPost.post_parent)
+    )
 
 
 def sync_parents(session: Session, parent_ids: set[int], term_id: int | None) -> None:
@@ -257,25 +270,29 @@ def sync_parents(session: Session, parent_ids: set[int], term_id: int | None) ->
     meta: dict[int, dict[str, str]] = {}
     lookup: dict[int, dict[str, Any]] = {}
     statuses: dict[int, str] = {}
-    for row in session.execute(PARENT_AGGREGATES_SQL, {"ids": sorted(parent_ids)}).mappings():
-        parent = int(row["post_parent"])
-        status = "instock" if row["instock"] else ("onbackorder" if row["onbackorder"] else "outofstock")
-        meta[parent] = {"_price": number(row["min_price"]), "_stock_status": status}
+    for row in _parent_aggregates(session, parent_ids):
+        parent = int(row.post_parent)
+        status = "instock" if row.instock else ("onbackorder" if row.onbackorder else "outofstock")
+        meta[parent] = {"_price": number(row.min_price), "_stock_status": status}
         lookup[parent] = {
-            "min_price": row["min_price"],
-            "max_price": row["max_price"],
-            "onsale": 1 if row["onsale"] else 0,
+            "min_price": row.min_price,
+            "max_price": row.max_price,
+            "onsale": 1 if row.onsale else 0,
             "stock_status": status,
         }
         statuses[parent] = status
     write_meta(session, meta)
     write_lookup(session, lookup)
     write_visibility(session, statuses, term_id)
-    names = [f"{prefix}{parent}" for parent in parent_ids
-             for prefix in ("_transient_wc_var_prices_", "_transient_timeout_wc_var_prices_")]
+    names = [
+        f"{prefix}{parent}"
+        for parent in parent_ids
+        for prefix in ("_transient_wc_var_prices_", "_transient_timeout_wc_var_prices_")
+    ]
     session.execute(
-        text("DELETE FROM wp_options WHERE option_name IN :names").bindparams(bindparam("names", expanding=True)),
-        {"names": names},
+        delete(WordPressOption)
+        .where(WordPressOption.option_name.in_(names))
+        .execution_options(synchronize_session=False)
     )
 
 
@@ -294,11 +311,7 @@ def apply_updates(session: Session, updates: list[Any]) -> tuple[int, list[str]]
         try:
             write_meta(session, {s.id: meta_values(s) for s in chunk})
             write_lookup(session, {s.id: lookup_values(s) for s in chunk})
-            write_visibility(
-                session,
-                {s.id: s.stock_status for s in chunk if s.stock_changed},
-                term_id,
-            )
+            write_visibility(session, {s.id: s.stock_status for s in chunk if s.stock_changed}, term_id)
             sync_parents(session, {s.parent_id for s in chunk if s.post_type == "product_variation"}, term_id)
             session.commit()
             written += len(chunk)

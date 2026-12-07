@@ -298,29 +298,129 @@ def test_number_formatting():
     assert number(None) == ""
 
 
-class RecordingSession:
-    def __init__(self, existing=()):
-        self.existing = set(existing)
-        self.statements = []
-
-    def execute(self, statement, params=None):
-        sql = str(statement)
-        self.statements.append((" ".join(sql.split()), params))
-        if sql.lstrip().startswith("SELECT DISTINCT post_id"):
-            return [(i,) for i in params["ids"] if i in self.existing]
-        return []
+# --- the DB writer against a real (SQLite) database built from the models ----------
 
 
-def test_write_meta_case_updates_existing_and_inserts_missing():
-    from app.services.wc_db_writer import write_meta
+def _wordpress_db():
+    from datetime import datetime
 
-    session = RecordingSession(existing={1})
-    write_meta(session, {1: {"_stock": "5"}, 2: {"_stock": "7"}})
-    sqls = [s for s, _ in session.statements]
-    update = next((s, p) for s, p in session.statements if s.startswith("UPDATE wp_postmeta"))
-    assert "CASE post_id WHEN :i0 THEN :v0 ELSE meta_value END" in update[0]
-    assert "AND meta_key = :k" in update[0]
-    assert update[1]["i0"] == 1 and update[1]["v0"] == "5" and update[1]["k"] == "_stock"
-    insert = next((s, p) for s, p in session.statements if s.startswith("INSERT INTO wp_postmeta"))
-    assert insert[1] == [{"p": 2, "k": "_stock", "v": "7"}]
-    assert len(sqls) == 3
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    from app.db.session import Base
+    from app.models.wordpress import (
+        WooCommerceProductLookup,
+        WordPressOption,
+        WordPressPost,
+        WordPressPostMeta,
+        WordPressTerm,
+        WordPressTermRelationship,
+        WordPressTermTaxonomy,
+    )
+
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    session = Session(engine)
+    now = datetime(2026, 1, 1)
+
+    def post(id_, post_type, parent=0, status="publish"):
+        blank = dict.fromkeys(
+            ["post_content", "post_title", "post_excerpt", "post_password", "post_name", "to_ping", "pinged",
+             "post_content_filtered", "guid", "post_mime_type"],
+            "",
+        )
+        return WordPressPost(
+            id=id_, post_author=1, post_date=now, post_date_gmt=now, post_modified=now, post_modified_gmt=now,
+            post_status=status, comment_status="closed", ping_status="closed", post_parent=parent,
+            menu_order=0, post_type=post_type, comment_count=0, **blank,
+        )
+
+    session.add_all([
+        post(1, "product"),
+        post(10, "product"),  # variable parent
+        post(11, "product_variation", parent=10),
+        post(12, "product_variation", parent=10),
+        WordPressTerm(term_id=7, name="outofstock", slug="outofstock"),
+        WordPressTermTaxonomy(term_taxonomy_id=9, term_id=7, taxonomy="product_visibility", count=0),
+        WordPressOption(option_name="_transient_wc_var_prices_10", option_value="x"),
+        WordPressOption(option_name="unrelated", option_value="keep"),
+    ])
+    meta = {
+        1: {"_sku": "A", "_manage_stock": "yes", "_stock": "3", "_regular_price": "100", "_price": "100"},
+        11: {"_sku": "B", "_manage_stock": "yes", "_stock": "2", "_regular_price": "50", "_price": "50"},
+        12: {"_sku": "C", "_manage_stock": "yes", "_stock": "0", "_regular_price": "80", "_price": "80",
+             "_backorders": "no"},
+    }
+    for post_id, values in meta.items():
+        session.add_all(WordPressPostMeta(post_id=post_id, meta_key=k, meta_value=v) for k, v in values.items())
+    for product_id, price, stock in ((1, 100, 3), (10, 50, None), (11, 50, 2), (12, 80, 0)):
+        session.add(
+            WooCommerceProductLookup(product_id=product_id, min_price=price, max_price=price, stock_quantity=stock)
+        )
+    session.add(WordPressTermRelationship(object_id=12, term_taxonomy_id=9))
+    session.commit()
+    return session
+
+
+def _meta(session, post_id, key):
+    from sqlalchemy import select
+
+    from app.models.wordpress import WordPressPostMeta
+
+    return session.scalars(
+        select(WordPressPostMeta.meta_value).where(
+            WordPressPostMeta.post_id == post_id, WordPressPostMeta.meta_key == key
+        )
+    ).all()
+
+
+def test_load_site_products_reads_meta_through_the_models():
+    session = _wordpress_db()
+    products = {p.sku: p for p in stock_sync.load_site_products(session)}
+    assert set(products) == {"A", "B", "C"}
+    assert products["A"].stock == 3 and products["A"].regular_price == Decimal("100")
+    assert products["B"].parent_id == 10 and products["B"].post_type == "product_variation"
+    assert products["C"].backorders == "no"
+
+
+def test_apply_updates_writes_meta_lookup_visibility_and_parents(monkeypatch):
+    from sqlalchemy import select
+
+    from app.models.wordpress import (
+        WooCommerceProductLookup,
+        WordPressOption,
+        WordPressTermRelationship,
+        WordPressTermTaxonomy,
+    )
+    from app.services.wc_db_writer import apply_updates
+
+    monkeypatch.setattr(settings, "sync_sale_prices", True)
+    session = _wordpress_db()
+    products = {p.sku: p for p in stock_sync.load_site_products(session)}
+    updates = [
+        stock_sync.Update(products["A"], "stock_quantity", 3, 0),  # sells out
+        stock_sync.Update(products["A"], "sale_price", None, Decimal("90")),
+        stock_sync.Update(products["B"], "stock_quantity", 2, 0),  # variation sells out
+        stock_sync.Update(products["C"], "stock_quantity", 0, 4),  # variation back in stock
+        stock_sync.Update(products["C"], "regular_price", Decimal("80"), Decimal("40")),
+    ]
+    written, errors = apply_updates(session, updates)
+    assert (written, errors) == (3, [])
+
+    assert _meta(session, 1, "_stock") == ["0"]
+    assert _meta(session, 1, "_stock_status") == ["outofstock"]  # inserted: it had no row
+    assert _meta(session, 1, "_sale_price") == ["90"] and _meta(session, 1, "_price") == ["90"]
+    assert _meta(session, 1, "_sale_price_dates_from") == [""]
+    assert _meta(session, 12, "_price") == ["40"] and _meta(session, 12, "_stock_status") == ["instock"]
+
+    lookup = {r.product_id: r for r in session.scalars(select(WooCommerceProductLookup))}
+    assert lookup[1].stock_status == "outofstock" and lookup[1].onsale == 1 and lookup[1].min_price == 90
+    assert lookup[12].stock_quantity == 4 and lookup[12].min_price == 40
+    # parent recomputed from its variations: cheapest price, in stock because 12 is
+    assert lookup[10].min_price == 40 and lookup[10].max_price == 50 and lookup[10].stock_status == "instock"
+    assert _meta(session, 10, "_price") == ["40"]
+
+    tagged = set(session.scalars(select(WordPressTermRelationship.object_id)))
+    assert tagged == {1, 11}
+    assert session.scalar(select(WordPressTermTaxonomy.count)) == 2
+    assert set(session.scalars(select(WordPressOption.option_name))) == {"unrelated"}
