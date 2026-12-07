@@ -60,12 +60,6 @@ class Settings(BaseSettings):
     sync_catalog_interval_seconds: int = 900
     sync_products_page_size: int = 500
     sync_state_dir: str = "/tmp/lara_sync"
-    woocommerce_api_url: str = "http://wordpress"
-    woocommerce_consumer_key: str = ""
-    woocommerce_consumer_secret: str = ""
-    # WordPress refuses REST basic auth over plain HTTP; the internal call to
-    # http://wordpress says it came through the HTTPS proxy.
-    woocommerce_forwarded_proto: str = "https"
 
     @property
     def celery_broker_url(self) -> str:

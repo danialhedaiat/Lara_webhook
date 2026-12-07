@@ -48,7 +48,7 @@ Direct SQL status updates bypass WordPress/WooCommerce status-change hooks. The 
 
 The site SKU is the Rahkaran barcode. Requests go 100 products at a time (`SYNC_BATCH_SIZE`); Rahkaran handles one request per session at a time, so the sync logs in `SYNC_RAHKARAN_SESSIONS` sessions and spreads the batches over them.
 
-Writes go through the WooCommerce REST API (batch endpoints) so WooCommerce updates stock status and its caches. Nothing is written unless `SYNC_APPLY=true` and `WOOCOMMERCE_CONSUMER_KEY`/`WOOCOMMERCE_CONSUMER_SECRET` are set (WooCommerce → Settings → Advanced → REST API, Read/Write). Price sync also needs `SYNC_PRICES=true`. Each run logs a report and writes it to `SYNC_STATE_DIR/last_<job>.json`.
+Writes go straight into the WordPress database with SQLAlchemy (`app/services/wc_db_writer.py`, like the Laravel `WooCommerceDirectDbService`): `UPDATE ... CASE` per column, one transaction per 500 products. It sets `_stock`, `_stock_status`, `_regular_price`, `_sale_price`, `_price` in `wp_postmeta`, the `wp_wc_product_meta_lookup` row, the `product_visibility` `outofstock` term, and recomputes variable parents (and deletes their `wc_var_prices` transients). Nothing is written unless `SYNC_APPLY=true`; price sync also needs `SYNC_PRICES=true`. Each run logs a report and writes it to `SYNC_STATE_DIR/last_<job>.json`.
 
 Run one job by hand (dry-run unless `--apply`):
 

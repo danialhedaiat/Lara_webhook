@@ -15,9 +15,9 @@ The site SKU is the Rahkaran barcode (``productNumber``). ``/price`` returns ria
 product), ``fee`` the same pre-VAT, and ``netOfFee`` the pre-VAT price after
 ``discount``. Site prices are toman.
 
-Reads come from the WordPress database; writes go through the WooCommerce REST API so
-WooCommerce updates stock status, lookup tables and caches itself. Nothing is written
-unless ``SYNC_APPLY`` is true (or ``--apply`` on the command line).
+Reads come from the WordPress database and writes go straight back into it in bulk
+(``app/services/wc_db_writer.py``). Nothing is written unless ``SYNC_APPLY`` is true
+(or ``--apply`` on the command line).
 """
 
 from __future__ import annotations
@@ -43,6 +43,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.services.rahkaran import RahkaranClient, RahkaranError
+from app.services.wc_db_writer import apply_updates
 
 try:  # Linux containers; the lock is a no-op where fcntl is missing (Windows dev).
     import fcntl
@@ -66,6 +67,7 @@ class SiteProduct:
     stock: int | None
     regular_price: Decimal | None
     sale_price: Decimal | None
+    backorders: str = "no"
 
 
 @dataclass(frozen=True)
@@ -183,13 +185,14 @@ SITE_PRODUCTS_SQL = text(
     """
     SELECT p.ID AS id, p.post_parent AS parent_id, p.post_type AS post_type,
            TRIM(sku.meta_value) AS sku, ms.meta_value AS manage_stock, st.meta_value AS stock,
-           rp.meta_value AS regular_price, sp.meta_value AS sale_price
+           rp.meta_value AS regular_price, sp.meta_value AS sale_price, bo.meta_value AS backorders
     FROM wp_posts p
     JOIN wp_postmeta sku ON sku.post_id = p.ID AND sku.meta_key = '_sku'
     LEFT JOIN wp_postmeta ms ON ms.post_id = p.ID AND ms.meta_key = '_manage_stock'
     LEFT JOIN wp_postmeta st ON st.post_id = p.ID AND st.meta_key = '_stock'
     LEFT JOIN wp_postmeta rp ON rp.post_id = p.ID AND rp.meta_key = '_regular_price'
     LEFT JOIN wp_postmeta sp ON sp.post_id = p.ID AND sp.meta_key = '_sale_price'
+    LEFT JOIN wp_postmeta bo ON bo.post_id = p.ID AND bo.meta_key = '_backorders'
     WHERE p.post_type IN ('product', 'product_variation')
       AND p.post_status IN ('publish', 'private')
       AND TRIM(sku.meta_value) <> ''
@@ -217,6 +220,7 @@ def load_site_products(session: Session) -> list[SiteProduct]:
                 stock=int(stock) if stock is not None else None,
                 regular_price=to_decimal(row["regular_price"]),
                 sale_price=to_decimal(row["sale_price"]),
+                backorders=row["backorders"] or "no",
             )
         )
     parents = {int(r[0]) for r in session.execute(PARENTS_SQL)}
@@ -380,76 +384,12 @@ def fetch_prices(
 # --- WooCommerce writes ----------------------------------------------------------
 
 
-class WooCommerceWriter:
-    def __init__(self) -> None:
-        if not settings.woocommerce_consumer_key or not settings.woocommerce_consumer_secret:
-            raise RuntimeError(
-                "SYNC_APPLY needs WOOCOMMERCE_CONSUMER_KEY and WOOCOMMERCE_CONSUMER_SECRET"
-            )
-        headers = {}
-        if settings.woocommerce_forwarded_proto:
-            headers["X-Forwarded-Proto"] = settings.woocommerce_forwarded_proto
-        self.http = httpx.Client(
-            base_url=settings.woocommerce_api_url.rstrip("/") + "/wp-json/wc/v3",
-            auth=(settings.woocommerce_consumer_key, settings.woocommerce_consumer_secret),
-            headers=headers,
-            timeout=httpx.Timeout(120.0, connect=10.0),
-            follow_redirects=False,
-        )
-
-    def close(self) -> None:
-        self.http.close()
-
-    @staticmethod
-    def _value(update: Update) -> Any:
-        if update.field == "stock_quantity":
-            return int(update.new)
-        # WooCommerce clears a sale price with an empty string.
-        return "" if update.new is None else str(update.new)
-
-    def apply(self, updates: list[Update]) -> tuple[int, list[str]]:
-        """Send updates in batches; returns (items accepted, error messages)."""
-        groups: dict[str, dict[int, dict[str, Any]]] = defaultdict(dict)
-        for update in updates:
-            product = update.product
-            endpoint = (
-                f"/products/{product.parent_id}/variations/batch"
-                if product.post_type == "product_variation"
-                else "/products/batch"
-            )
-            item = groups[endpoint].setdefault(product.id, {"id": product.id})
-            item[update.field] = self._value(update)
-        accepted = 0
-        errors: list[str] = []
-        for endpoint, items in groups.items():
-            for chunk in chunks(list(items.values()), WC_BATCH_SIZE):
-                try:
-                    response = self.http.post(endpoint, json={"update": chunk})
-                    response.raise_for_status()
-                    results = response.json().get("update") or []
-                except (httpx.HTTPError, ValueError, AttributeError) as exc:
-                    errors.append(f"{endpoint}: {exc}")
-                    continue
-                for result in results:
-                    if isinstance(result, dict) and result.get("error"):
-                        error = result["error"]
-                        message = error.get("message") if isinstance(error, dict) else error
-                        errors.append(f"{endpoint} id={result.get('id')}: {message}")
-                    else:
-                        accepted += 1
-        return accepted, errors
-
-
-def _apply(updates: list[Update], report: dict[str, Any], apply: bool) -> None:
+def _apply(session: Session, updates: list[Update], report: dict[str, Any], apply: bool) -> None:
     report["applied"] = False
     if not apply or not updates:
         return
-    writer = WooCommerceWriter()
-    try:
-        accepted, errors = writer.apply(updates)
-    finally:
-        writer.close()
-    report.update(applied=True, accepted=accepted, write_errors=errors[:SAMPLE_SIZE], write_error_count=len(errors))
+    written, errors = apply_updates(session, updates)
+    report.update(applied=True, products_written=written, write_errors=errors[:SAMPLE_SIZE], write_error_count=len(errors))
 
 
 def _sample(updates: list[Update]) -> list[dict[str, Any]]:
@@ -521,7 +461,7 @@ def run_catalog_sync(session: Session, apply: bool | None = None) -> dict[str, A
             sale_removed=sum(1 for u in updates if u.field == "sale_price" and u.new is None),
             price_changes_sample=_sample(updates),
         )
-        _apply(updates, report, apply)
+        _apply(session, updates, report, apply)
     report["seconds"] = round(time.monotonic() - started, 1)
     _write_report("catalog", report)
     return report
@@ -557,7 +497,7 @@ def run_stock_sync(session: Session, apply: bool | None = None) -> dict[str, Any
         "back_in_stock": sum(1 for u in updates if (u.old or 0) <= 0 < u.new),
         "stock_changes_sample": _sample(updates),
     }
-    _apply(updates, report, apply)
+    _apply(session, updates, report, apply)
     report["seconds"] = round(time.monotonic() - started, 1)
     _write_report("stock", report)
     return report

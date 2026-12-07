@@ -250,39 +250,77 @@ def test_iter_products_pages_until_short_page():
     assert [p["productId"] for p in client.iter_products(page_size=2)] == [1, 2, 3]
 
 
-# --- WooCommerce writer -----------------------------------------------------------------
+# --- direct DB writer ----------------------------------------------------------------
 
 
-def test_woocommerce_writer_groups_variations_and_clears_sale(monkeypatch):
-    monkeypatch.setattr(settings, "woocommerce_consumer_key", "ck")
-    monkeypatch.setattr(settings, "woocommerce_consumer_secret", "cs")
-    seen = []
+def test_target_state_merges_updates_and_derives_status_and_active_price():
+    from app.services.wc_db_writer import lookup_values, meta_values, target_states
 
-    def handler(request):
-        body = json.loads(request.content)
-        seen.append((request.url.path, request.headers.get("x-forwarded-proto"), body))
-        update = [{"id": i["id"]} for i in body["update"]]
-        if request.url.path.endswith("/products/batch"):
-            update[0] = {"id": update[0]["id"], "error": {"message": "nope"}}
-        return httpx.Response(200, json={"update": update})
-
-    writer = stock_sync.WooCommerceWriter()
-    writer.http = httpx.Client(
-        base_url="http://wordpress/wp-json/wc/v3",
-        transport=httpx.MockTransport(handler),
-        headers={"X-Forwarded-Proto": "https"},
-    )
-    simple = product(id=1, sku="a")
-    variation = product(id=2, sku="v", post_type="product_variation", parent_id=9)
-    accepted, errors = writer.apply([
-        Update(simple, "stock_quantity", 0, 4),
-        Update(simple, "regular_price", Decimal(1), Decimal(109900)),
+    simple = product(id=1, sku="a", stock=3, regular="100000", sale="90000")
+    variation = product(id=2, sku="v", stock=0, post_type="product_variation", parent_id=9)
+    backorder = SiteProduct(3, 0, "product", "b", True, 2, Decimal(5), None, backorders="notify")
+    states = {s.id: s for s in target_states([
+        Update(simple, "stock_quantity", 3, 0),
+        Update(simple, "regular_price", Decimal(100000), Decimal(120000)),
         Update(simple, "sale_price", Decimal(90000), None),
-        Update(variation, "stock_quantity", 1, 0),
-    ])
-    assert ("/wp-json/wc/v3/products/batch", "https",
-            {"update": [{"id": 1, "stock_quantity": 4, "regular_price": "109900", "sale_price": ""}]}) in seen
-    assert ("/wp-json/wc/v3/products/9/variations/batch", "https",
-            {"update": [{"id": 2, "stock_quantity": 0}]}) in seen
-    assert accepted == 1
-    assert errors == ["/products/batch id=1: nope"]
+        Update(variation, "stock_quantity", 0, 4),
+        Update(backorder, "stock_quantity", 2, 0),
+    ])}
+    assert meta_values(states[1]) == {
+        "_stock": "0", "_stock_status": "outofstock",
+        "_regular_price": "120000", "_sale_price": "", "_price": "120000",
+        "_sale_price_dates_from": "", "_sale_price_dates_to": "",
+    }
+    assert lookup_values(states[1]) == {
+        "stock_quantity": 0, "stock_status": "outofstock",
+        "min_price": Decimal(120000), "max_price": Decimal(120000), "onsale": 0,
+    }
+    assert meta_values(states[2]) == {"_stock": "4", "_stock_status": "instock"}
+    assert states[3].stock_status == "onbackorder"
+
+
+def test_active_price_uses_sale_only_below_regular():
+    from app.services.wc_db_writer import meta_values, target_states
+
+    p = product(id=1, regular="100000", sale=None)
+    (state,) = target_states([Update(p, "sale_price", None, Decimal(85000))])
+    assert meta_values(state)["_price"] == "85000"
+    (state,) = target_states([Update(p, "sale_price", None, Decimal(100000))])
+    assert meta_values(state)["_sale_price"] == "" and meta_values(state)["_price"] == "100000"
+
+
+def test_number_formatting():
+    from app.services.wc_db_writer import number
+
+    assert number(Decimal("109900.0000")) == "109900"
+    assert number(Decimal("355045.90")) == "355045.9"
+    assert number(0) == "0"
+    assert number(None) == ""
+
+
+class RecordingSession:
+    def __init__(self, existing=()):
+        self.existing = set(existing)
+        self.statements = []
+
+    def execute(self, statement, params=None):
+        sql = str(statement)
+        self.statements.append((" ".join(sql.split()), params))
+        if sql.lstrip().startswith("SELECT DISTINCT post_id"):
+            return [(i,) for i in params["ids"] if i in self.existing]
+        return []
+
+
+def test_write_meta_case_updates_existing_and_inserts_missing():
+    from app.services.wc_db_writer import write_meta
+
+    session = RecordingSession(existing={1})
+    write_meta(session, {1: {"_stock": "5"}, 2: {"_stock": "7"}})
+    sqls = [s for s, _ in session.statements]
+    update = next((s, p) for s, p in session.statements if s.startswith("UPDATE wp_postmeta"))
+    assert "CASE post_id WHEN :i0 THEN :v0 ELSE meta_value END" in update[0]
+    assert "AND meta_key = :k" in update[0]
+    assert update[1]["i0"] == 1 and update[1]["v0"] == "5" and update[1]["k"] == "_stock"
+    insert = next((s, p) for s, p in session.statements if s.startswith("INSERT INTO wp_postmeta"))
+    assert insert[1] == [{"p": 2, "k": "_stock", "v": "7"}]
+    assert len(sqls) == 3
