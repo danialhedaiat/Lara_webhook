@@ -1,17 +1,19 @@
 """Rahkaran -> WooCommerce stock and price sync.
 
-Two jobs, both driven by Celery beat (``app/tasks/sync.py``):
+Two jobs, both driven by Celery beat (``app/tasks/sync.py``); the Rahkaran calls are
+the ones the previous Laravel integration used (``ShopsSyncController``):
 
-* catalog: reads every Rahkaran retail product (barcode -> productId, fee), stores
-  the map in ``SYNC_STATE_DIR`` and, when ``SYNC_PRICES`` is on, updates WooCommerce
-  regular prices that differ.
-* stock: for each published WooCommerce product/variation with a SKU and managed
-  stock, asks Rahkaran for the remaining quantity in ``RAHKARAN_INVENTORY_ID`` and
-  updates the ones that differ.
+* stock: for every published WooCommerce product/variation with a SKU and managed
+  stock, reads ESales ``/remainings`` for the stores in ``SYNC_STOCK_STORE_IDS``
+  (Doman 27 + Sana 18), sums them and updates the ones that differ.
+* catalog: reads every Rahkaran retail product (barcode -> productId), caches the map
+  in ``SYNC_STATE_DIR`` and, when ``SYNC_PRICES`` is on, reads ESales ``/price`` for
+  ``SYNC_RETAIL_SHOP_ID`` and updates regular and sale prices that differ.
 
-The site SKU is the Rahkaran barcode (``productNumber``). Rahkaran fees are pre-VAT
-rial; site prices are VAT-inclusive toman: ``fee * (1 + VAT) / RAHKARAN_AMOUNT_MULTIPLIER``,
-where VAT (9% or 10%) is the rate that gives a round price (see ``site_price``).
+The site SKU is the Rahkaran barcode (``productNumber``). ``/price`` returns rial:
+``consumerFee`` is the VAT-inclusive list price (Rahkaran applies 9% or 10% per
+product), ``fee`` the same pre-VAT, and ``netOfFee`` the pre-VAT price after
+``discount``. Site prices are toman.
 
 Reads come from the WordPress database; writes go through the WooCommerce REST API so
 WooCommerce updates stock status, lookup tables and caches itself. Nothing is written
@@ -28,7 +30,7 @@ import os
 import queue
 import time
 from collections import defaultdict
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
@@ -67,15 +69,15 @@ class SiteProduct:
 
 
 @dataclass(frozen=True)
-class CatalogEntry:
-    product_id: int
-    fee: Decimal
+class ShopPrice:
+    regular: Decimal  # toman, VAT included
+    sale: Decimal | None  # toman, only when Rahkaran returns a discount
 
 
 @dataclass(frozen=True)
 class Update:
     product: SiteProduct
-    field: str  # "stock_quantity" or "regular_price"
+    field: str  # "stock_quantity", "regular_price" or "sale_price"
     old: Any
     new: Any
 
@@ -93,67 +95,50 @@ def to_decimal(value: Any) -> Decimal | None:
     return result if result.is_finite() else None
 
 
-def vat_rates() -> list[Decimal]:
-    return [Decimal(x) for x in settings.sync_vat_rates.replace(" ", "").split(",") if x]
-
-
-def site_price(fee: Decimal, current: Decimal | None = None) -> Decimal | None:
-    """Pre-VAT rial fee -> VAT-inclusive toman, or None when no VAT rate gives a round price.
-
-    Rahkaran adds 9% or 10% VAT per product and the result is a round number, but the
-    API does not say which rate applies. For each rounding step in
-    ``SYNC_PRICE_ROUND_RIAL`` (coarsest first), each rate in ``SYNC_VAT_RATES`` is tried;
-    a candidate counts when ``fee * (1 + rate)`` is within
-    ``SYNC_PRICE_ROUND_TOLERANCE_RIAL`` of a multiple of the step. If several count, the
-    one equal to the current site price wins, otherwise the closest (ties: the first
-    rate listed). If no step gives a candidate, a current price that equals either rate
-    to the whole toman is kept as it is.
-    """
-    multiplier = settings.rahkaran_amount_multiplier
-    tolerance = settings.sync_price_round_tolerance_rial
-    rates = vat_rates()
-    for unit in price_round_units():
-        candidates: list[tuple[Decimal, Decimal]] = []  # (deviation, toman price)
-        for rate in rates:
-            gross = fee * (Decimal(1) + rate)
-            rounded = (gross / unit).quantize(Decimal(1), rounding=ROUND_HALF_UP) * unit
-            if rounded > 0 and abs(gross - rounded) <= tolerance:
-                candidates.append((abs(gross - rounded), rounded / multiplier))
-        if candidates:
-            for _, price in candidates:
-                if current is not None and price == current:
-                    return price
-            return min(candidates, key=lambda c: c[0])[1]
-    if current is not None:
-        for rate in rates:
-            exact = (fee * (Decimal(1) + rate) / multiplier).quantize(Decimal(1), rounding=ROUND_HALF_UP)
-            if exact == current:
-                return current
-    return None
-
-
-def price_round_units() -> list[Decimal]:
-    return [Decimal(x) for x in settings.sync_price_round_rial.replace(" ", "").split(",") if x]
-
-
-def store_quantity(rows: Iterable[dict[str, Any]], store_ids: Iterable[int]) -> int:
-    """Whole units available across ``store_ids``; null/negative per store count as 0."""
-    wanted = set(store_ids)
-    total = Decimal(0)
-    for row in rows:
-        try:
-            row_store = int(row.get("StoreID"))
-        except (TypeError, ValueError):
-            continue
-        if row_store in wanted:
-            total += max(Decimal(0), to_decimal(row.get("RemainingQuantity")) or Decimal(0))
-    return int(total)
+def _ids(value: str) -> list[int]:
+    return [int(x) for x in value.replace(" ", "").split(",") if x]
 
 
 def stock_store_ids() -> list[int]:
     """``SYNC_STOCK_STORE_IDS`` (comma-separated), else ``RAHKARAN_INVENTORY_ID``."""
-    ids = [int(x) for x in settings.sync_stock_store_ids.replace(" ", "").split(",") if x]
-    return ids or [settings.rahkaran_inventory_id]
+    return _ids(settings.sync_stock_store_ids) or [settings.rahkaran_inventory_id]
+
+
+def sum_remainings(rows: Iterable[dict[str, Any]]) -> dict[int, int]:
+    """productId -> whole units summed over the returned stores, never below 0.
+
+    Stores are summed before clamping, as the Laravel sync did: a negative store
+    (oversold) reduces what the other store can offer.
+    """
+    totals: dict[int, Decimal] = defaultdict(Decimal)
+    for row in rows:
+        try:
+            product_id = int(row.get("productId"))
+        except (TypeError, ValueError):
+            continue
+        totals[product_id] += to_decimal(row.get("remainings")) or Decimal(0)
+    return {product_id: max(0, int(total)) for product_id, total in totals.items()}
+
+
+def shop_price(row: dict[str, Any]) -> ShopPrice | None:
+    """ESales ``/price`` row (rial) -> site prices (toman); None without a usable price."""
+    multiplier = settings.rahkaran_amount_multiplier
+    consumer = to_decimal(row.get("consumerFee")) or Decimal(0)
+    fee = to_decimal(row.get("fee")) or Decimal(0)
+    discount = to_decimal(row.get("discount")) or Decimal(0)
+    net = to_decimal(row.get("netOfFee")) or Decimal(0)
+    if consumer <= 0:
+        return None
+    regular = (consumer / multiplier).quantize(Decimal(1), rounding=ROUND_HALF_UP)
+    sale = None
+    # A lower netOfFee alone is not a discount (price lists, tax); only an explicit one is.
+    if discount > 0 and net > 0 and fee > 0:
+        # Apply the product's own VAT ratio (consumerFee / fee: 1.09 or 1.10).
+        gross = net * consumer / fee
+        sale = (gross / multiplier).quantize(Decimal(1), rounding=ROUND_HALF_UP)
+        if sale >= regular:
+            sale = None
+    return ShopPrice(regular, sale)
 
 
 def drop_variable_parents(products: Iterable[SiteProduct], parent_ids: set[int]) -> list[SiteProduct]:
@@ -162,7 +147,7 @@ def drop_variable_parents(products: Iterable[SiteProduct], parent_ids: set[int])
 
 
 def diff_stock(products: Iterable[SiteProduct], quantities: dict[str, int]) -> list[Update]:
-    """``quantities`` maps SKU -> Rahkaran quantity; SKUs missing from it are left alone."""
+    """``quantities``: SKU -> Rahkaran quantity; SKUs missing from it are left alone."""
     updates = []
     for product in products:
         if not product.manage_stock or product.sku not in quantities:
@@ -174,29 +159,34 @@ def diff_stock(products: Iterable[SiteProduct], quantities: dict[str, int]) -> l
 
 
 def diff_prices(
-    products: Iterable[SiteProduct], catalog: dict[str, CatalogEntry]
-) -> tuple[list[Update], list[Update], list[SiteProduct]]:
-    """Return (updates, skipped_too_large, no_round_price)."""
+    products: Iterable[SiteProduct], prices: dict[str, ShopPrice]
+) -> tuple[list[Update], list[Update]]:
+    """Return (updates, skipped). A product whose regular price would move by more than
+    ``SYNC_MAX_PRICE_CHANGE_RATIO`` is skipped entirely (regular and sale)."""
     updates: list[Update] = []
     skipped: list[Update] = []
-    unresolved: list[SiteProduct] = []
     for product in products:
-        entry = catalog.get(product.sku)
-        if entry is None or entry.fee <= 0:
+        price = prices.get(product.sku)
+        if price is None:
+            continue
+        changes = []
+        if product.regular_price != price.regular:
+            changes.append(Update(product, "regular_price", product.regular_price, price.regular))
+        if settings.sync_sale_prices and product.sale_price != price.sale:
+            changes.append(Update(product, "sale_price", product.sale_price, price.sale))
+        if not changes:
             continue
         current = product.regular_price
-        target = site_price(entry.fee, current)
-        if target is None:
-            unresolved.append(product)
-            continue
-        if current is not None and current == target:
-            continue
-        update = Update(product, "regular_price", current, target)
-        if current and abs(target - current) / current > settings.sync_max_price_change_ratio:
-            skipped.append(update)
+        if current and abs(price.regular - current) / current > settings.sync_max_price_change_ratio:
+            skipped.extend(changes)
         else:
-            updates.append(update)
-    return updates, skipped, unresolved
+            updates.extend(changes)
+    return updates, skipped
+
+
+def chunks(items: list[Any], size: int) -> list[list[Any]]:
+    size = max(1, size)
+    return [items[i : i + size] for i in range(0, len(items), size)]
 
 
 # --- site (WordPress DB) ------------------------------------------------------
@@ -224,7 +214,6 @@ PARENTS_SQL = text(
     WHERE post_type = 'product_variation' AND post_status IN ('publish', 'private')
     """
 )
-
 
 def load_site_products(session: Session) -> list[SiteProduct]:
     products = []
@@ -255,38 +244,33 @@ def state_dir() -> Path:
     return path
 
 
-def build_catalog(client: RahkaranPool) -> dict[str, CatalogEntry]:
-    catalog: dict[str, CatalogEntry] = {}
+def build_catalog(client: RahkaranPool) -> dict[str, int]:
+    """Barcode (``productNumber``) -> Rahkaran productId for every retail product."""
+    catalog: dict[str, int] = {}
     for item in client.iter_products(settings.sync_products_page_size):
         barcode = str(item.get("productNumber") or "").strip()
-        fee = to_decimal(item.get("fee"))
         try:
             product_id = int(item.get("productId"))
         except (TypeError, ValueError):
             continue
-        if barcode and fee is not None:
-            catalog[barcode] = CatalogEntry(product_id, fee)
+        if barcode:
+            catalog[barcode] = product_id
     return catalog
 
 
-def save_catalog(catalog: dict[str, CatalogEntry]) -> None:
+def save_catalog(catalog: dict[str, int]) -> None:
     path = state_dir() / CATALOG_FILE
     tmp = path.with_suffix(".tmp")
-    data = {
-        "built_at": time.time(),
-        "products": {k: [v.product_id, str(v.fee)] for k, v in catalog.items()},
-    }
-    tmp.write_text(json.dumps(data), encoding="utf-8")
+    tmp.write_text(json.dumps({"built_at": time.time(), "products": catalog}), encoding="utf-8")
     os.replace(tmp, path)
 
 
-def load_catalog() -> tuple[dict[str, CatalogEntry], float] | None:
+def load_catalog() -> dict[str, int] | None:
     path = Path(settings.sync_state_dir) / CATALOG_FILE
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        catalog = {k: CatalogEntry(int(v[0]), Decimal(v[1])) for k, v in data["products"].items()}
-        return catalog, float(data["built_at"])
-    except (OSError, ValueError, KeyError, TypeError, InvalidOperation):
+        return {str(k): int(v) for k, v in data["products"].items()}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
 
 
@@ -324,11 +308,14 @@ class RahkaranPool:
     def get_product_by_barcode(self, barcode: str) -> dict[str, Any] | None:
         return self._call("get_product_by_barcode", barcode)
 
-    def get_remaining_quantities(self, product_id: int) -> list[dict[str, Any]]:
-        return self._call("get_remaining_quantities", product_id)
+    def get_remainings(self, product_ids: list[int], store_ids: list[int]) -> list[dict[str, Any]]:
+        return self._call("get_remainings", product_ids, store_ids)
+
+    def get_prices(self, product_ids: list[int], retail_shop_id: int) -> list[dict[str, Any]]:
+        return self._call("get_prices", product_ids, retail_shop_id)
 
 
-def _parallel(fn, items: list[Any]) -> Iterator[tuple[Any, Any, Exception | None]]:
+def _parallel(fn: Callable[[Any], Any], items: list[Any]) -> Iterator[tuple[Any, Any, Exception | None]]:
     def call(item: Any) -> tuple[Any, Any, Exception | None]:
         try:
             return item, fn(item), None
@@ -339,38 +326,67 @@ def _parallel(fn, items: list[Any]) -> Iterator[tuple[Any, Any, Exception | None
         yield from pool.map(call, items)
 
 
-def resolve_missing(
-    client: RahkaranPool, catalog: dict[str, CatalogEntry], skus: Iterable[str]
-) -> int:
+def resolve_missing(client: RahkaranPool, catalog: dict[str, int], skus: Iterable[str]) -> int:
     """Look up site SKUs absent from the catalog by barcode; returns how many were found."""
     missing = sorted({sku for sku in skus if sku not in catalog})
     found = 0
     for sku, product, error in _parallel(client.get_product_by_barcode, missing):
         if error is None and product:
-            fee = to_decimal(product.get("fee"))
-            catalog[sku] = CatalogEntry(int(product["productId"]), fee or Decimal(0))
+            catalog[sku] = int(product["productId"])
             found += 1
     return found
+
+
+def _by_product(sku_to_product_id: dict[str, int]) -> dict[int, list[str]]:
+    by_product: dict[int, list[str]] = defaultdict(list)
+    for sku, product_id in sku_to_product_id.items():
+        by_product[product_id].append(sku)
+    return by_product
 
 
 def fetch_quantities(
     client: RahkaranPool, sku_to_product_id: dict[str, int]
 ) -> tuple[dict[str, int], list[str]]:
-    """Return (sku -> quantity, failed skus). Failed SKUs must not be treated as 0."""
+    """Return (sku -> summed quantity, failed skus). Failed SKUs must not be treated as 0."""
     store_ids = stock_store_ids()
-    by_product: dict[int, list[str]] = defaultdict(list)
-    for sku, product_id in sku_to_product_id.items():
-        by_product[product_id].append(sku)
+    by_product = _by_product(sku_to_product_id)
     quantities: dict[str, int] = {}
     failed: list[str] = []
-    for product_id, rows, error in _parallel(client.get_remaining_quantities, list(by_product)):
-        if error is not None:
-            failed.extend(by_product[product_id])
-            continue
-        quantity = store_quantity(rows, store_ids)
-        for sku in by_product[product_id]:
-            quantities[sku] = quantity
+    batches = chunks(sorted(by_product), settings.sync_batch_size)
+    for batch, rows, error in _parallel(lambda b: client.get_remainings(b, store_ids), batches):
+        totals = sum_remainings(rows) if error is None else {}
+        for product_id in batch:
+            if product_id in totals:
+                for sku in by_product[product_id]:
+                    quantities[sku] = totals[product_id]
+            else:
+                failed.extend(by_product[product_id])
     return quantities, failed
+
+
+def fetch_prices(
+    client: RahkaranPool, sku_to_product_id: dict[str, int]
+) -> tuple[dict[str, ShopPrice], list[str]]:
+    """Return (sku -> site price, skus Rahkaran gave no usable price for)."""
+    by_product = _by_product(sku_to_product_id)
+    prices: dict[str, ShopPrice] = {}
+    missing: list[str] = []
+    batches = chunks(sorted(by_product), settings.sync_batch_size)
+    shop_id = settings.sync_retail_shop_id
+    for batch, rows, error in _parallel(lambda b: client.get_prices(b, shop_id), batches):
+        found: dict[int, ShopPrice] = {}
+        for row in rows or []:
+            price = shop_price(row)
+            with contextlib.suppress(TypeError, ValueError):
+                if price is not None:
+                    found[int(row.get("itemId"))] = price
+        for product_id in batch:
+            if product_id in found:
+                for sku in by_product[product_id]:
+                    prices[sku] = found[product_id]
+            else:
+                missing.extend(by_product[product_id])
+    return prices, missing
 
 
 # --- WooCommerce writes ----------------------------------------------------------
@@ -396,6 +412,13 @@ class WooCommerceWriter:
     def close(self) -> None:
         self.http.close()
 
+    @staticmethod
+    def _value(update: Update) -> Any:
+        if update.field == "stock_quantity":
+            return int(update.new)
+        # WooCommerce clears a sale price with an empty string.
+        return "" if update.new is None else str(update.new)
+
     def apply(self, updates: list[Update]) -> tuple[int, list[str]]:
         """Send updates in batches; returns (items accepted, error messages)."""
         groups: dict[str, dict[int, dict[str, Any]]] = defaultdict(dict)
@@ -407,15 +430,11 @@ class WooCommerceWriter:
                 else "/products/batch"
             )
             item = groups[endpoint].setdefault(product.id, {"id": product.id})
-            item[update.field] = (
-                str(update.new) if update.field == "regular_price" else int(update.new)
-            )
+            item[update.field] = self._value(update)
         accepted = 0
         errors: list[str] = []
         for endpoint, items in groups.items():
-            payload = list(items.values())
-            for start in range(0, len(payload), WC_BATCH_SIZE):
-                chunk = payload[start : start + WC_BATCH_SIZE]
+            for chunk in chunks(list(items.values()), WC_BATCH_SIZE):
                 try:
                     response = self.http.post(endpoint, json={"update": chunk})
                     response.raise_for_status()
@@ -425,7 +444,8 @@ class WooCommerceWriter:
                     continue
                 for result in results:
                     if isinstance(result, dict) and result.get("error"):
-                        message = result["error"].get("message") if isinstance(result["error"], dict) else result["error"]
+                        error = result["error"]
+                        message = error.get("message") if isinstance(error, dict) else error
                         errors.append(f"{endpoint} id={result.get('id')}: {message}")
                     else:
                         accepted += 1
@@ -446,7 +466,7 @@ def _apply(updates: list[Update], report: dict[str, Any], apply: bool) -> None:
 
 def _sample(updates: list[Update]) -> list[dict[str, Any]]:
     return [
-        {"id": u.product.id, "sku": u.product.sku, "old": str(u.old), "new": str(u.new)}
+        {"id": u.product.id, "sku": u.product.sku, "field": u.field, "old": str(u.old), "new": str(u.new)}
         for u in updates[:SAMPLE_SIZE]
     ]
 
@@ -479,39 +499,38 @@ def job_lock(name: str) -> Iterator[bool]:
 def run_catalog_sync(session: Session, apply: bool | None = None) -> dict[str, Any]:
     apply = settings.sync_apply if apply is None else apply
     started = time.monotonic()
+    products = load_site_products(session)
     client = RahkaranPool(settings.sync_rahkaran_sessions, timeout=120.0)
     try:
         client.login()
         catalog = build_catalog(client)
-        products = load_site_products(session)
         found = resolve_missing(client, catalog, (p.sku for p in products))
+        save_catalog(catalog)
+        report: dict[str, Any] = {
+            "job": "catalog",
+            "rahkaran_products": len(catalog),
+            "site_products": len(products),
+            "matched_by_barcode_lookup": found,
+            "unmatched_skus": sum(1 for p in products if p.sku not in catalog),
+            "prices_enabled": settings.sync_prices,
+        }
+        if settings.sync_prices:
+            sku_to_product_id = {p.sku: catalog[p.sku] for p in products if p.sku in catalog}
+            prices, no_price = fetch_prices(client, sku_to_product_id)
     finally:
         client.close()
-    save_catalog(catalog)
 
-    report: dict[str, Any] = {
-        "job": "catalog",
-        "rahkaran_products": len(catalog),
-        "site_products": len(products),
-        "matched_by_barcode_lookup": found,
-        "unmatched_skus": sum(1 for p in products if p.sku not in catalog),
-        "prices_enabled": settings.sync_prices,
-    }
     if settings.sync_prices:
-        updates, skipped, unresolved = diff_prices(products, catalog)
+        updates, skipped = diff_prices(products, prices)
         report.update(
-            price_changes=len(updates),
+            retail_shop_id=settings.sync_retail_shop_id,
+            no_rahkaran_price=len(no_price),
+            products_with_sale=sum(1 for p in prices.values() if p.sale is not None),
+            regular_price_changes=sum(1 for u in updates if u.field == "regular_price"),
+            sale_price_changes=sum(1 for u in updates if u.field == "sale_price"),
             price_changes_sample=_sample(updates),
-            price_skipped_too_large=len(skipped),
-            price_skipped_sample=_sample(skipped),
-            price_no_round_vat=len(unresolved),
-            price_no_round_vat_sample=[
-                {"id": p.id, "sku": p.sku, "fee": str(catalog[p.sku].fee), "site": str(p.regular_price)}
-                for p in unresolved[:SAMPLE_SIZE]
-            ],
-            sale_not_below_new_regular=sum(
-                1 for u in updates if u.product.sale_price and u.product.sale_price >= u.new
-            ),
+            skipped_too_large=len({u.product.id for u in skipped}),
+            skipped_sample=_sample(skipped),
         )
         _apply(updates, report, apply)
     report["seconds"] = round(time.monotonic() - started, 1)
@@ -524,14 +543,13 @@ def run_stock_sync(session: Session, apply: bool | None = None) -> dict[str, Any
     started = time.monotonic()
     products = load_site_products(session)
     managed = [p for p in products if p.manage_stock]
-    cached = load_catalog()
-    client = RahkaranPool(settings.sync_rahkaran_sessions)
+    client = RahkaranPool(settings.sync_rahkaran_sessions, timeout=60.0)
     try:
         client.login()
         # Without a catalog yet, every SKU is resolved by barcode (slower first run).
-        catalog = cached[0] if cached else {}
+        catalog = load_catalog() or {}
         resolve_missing(client, catalog, (p.sku for p in managed))
-        sku_to_product_id = {p.sku: catalog[p.sku].product_id for p in managed if p.sku in catalog}
+        sku_to_product_id = {p.sku: catalog[p.sku] for p in managed if p.sku in catalog}
         quantities, failed = fetch_quantities(client, sku_to_product_id)
     finally:
         client.close()

@@ -46,14 +46,13 @@ class Settings(BaseSettings):
     sync_enabled: bool = True
     sync_apply: bool = False
     sync_prices: bool = False
-    # Rahkaran stores whose remaining quantity is summed into site stock, e.g. "4,18".
-    # Empty means RAHKARAN_INVENTORY_ID only.
-    sync_stock_store_ids: str = ""
-    # VAT rates Rahkaran may apply; per product the one giving a round price is used.
-    sync_vat_rates: str = "0.1,0.09"
-    # Rounding steps (rial) a VAT-inclusive Rahkaran price lands on, coarsest first.
-    sync_price_round_rial: str = "1000,500"
-    sync_price_round_tolerance_rial: Decimal = Decimal(5)
+    # Rahkaran stores summed into site stock (ESales /remainings): Doman 27 + Sana 18.
+    sync_stock_store_ids: str = "27,18"
+    # Retail shop whose prices the site uses (ESales /price).
+    sync_retail_shop_id: int = 4
+    sync_sale_prices: bool = False
+    # Products per ESales /remainings or /price request.
+    sync_batch_size: int = 100
     sync_concurrency: int = 10
     # Separate Rahkaran logins used in parallel; Rahkaran serializes requests per session.
     sync_rahkaran_sessions: int = 10

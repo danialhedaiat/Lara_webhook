@@ -54,7 +54,6 @@ def _normalize_mobile(value: Any) -> str:
 class RahkaranClient:
     PRODUCTS_PATH = "/Retail/Api/Structure/ProductService.svc/GetProducts"
     PRODUCT_BY_BARCODE_PATH = "/Retail/Api/Structure/ProductService.svc/getProductByBarcode"
-    REMAINING_QUANTITY_PATH = "/Retail/Api/DocumentStructure/StoreService.svc/GetRemainingQuantityInfo"
 
     def __init__(self, timeout: float = 30.0) -> None:
         self.base_url = settings.rahkaran_base_url.rstrip("/")
@@ -165,14 +164,54 @@ class RahkaranClient:
             product = None
         return product if isinstance(product, dict) and product.get("productId") else None
 
-    def get_remaining_quantities(self, product_id: int) -> list[dict[str, Any]]:
-        """Per-store stock rows: StoreID, StoreName, RemainingQuantity (may be null)."""
-        result = self._read(self.REMAINING_QUANTITY_PATH, {"productId": product_id})
-        if result is None:
-            return []
-        if not isinstance(result, list):
-            raise RahkaranError("Rahkaran GetRemainingQuantityInfo did not return a list")
-        return [row for row in result if isinstance(row, dict)]
+    def _esales(self, path: str, payload: dict[str, Any]) -> list[dict[str, Any]]:
+        """POST an ESales read endpoint and return its ``result`` list (one re-login on 401/403)."""
+        for attempt in (1, 2):
+            generation = self._login_generation
+            response = self.http.post(self.retail_url + path, json=payload)
+            if response.status_code in (401, 403) and attempt == 1:
+                with self._login_lock:
+                    if generation == self._login_generation:
+                        self._login()
+                        self._login_generation += 1
+                continue
+            body = _json_response(response)
+            metadata = (body.get("metadata") or {}) if isinstance(body, dict) else {}
+            if not isinstance(body, dict) or metadata.get("isSuccessfull") is False:
+                raise RahkaranError(f"Rahkaran {path} failed: {metadata.get('errorMessage') or 'bad response'}")
+            result = body.get("result")
+            return [row for row in result if isinstance(row, dict)] if isinstance(result, list) else []
+        raise RahkaranError(f"Rahkaran session could not be renewed for {path}")
+
+    def get_remainings(self, product_ids: list[int], store_ids: list[int]) -> list[dict[str, Any]]:
+        """Stock per (productId, storeId) via ESales ``/remainings``: rows have ``remainings``.
+
+        Unlike the Retail StoreService, this reads any store by id (e.g. Doman, 27),
+        not only the stores attached to the cashier's register.
+        """
+        payload = {
+            "productRemainingDatas": [
+                {"productId": product_id, "storeId": store_id}
+                for product_id in product_ids
+                for store_id in store_ids
+            ]
+        }
+        return self._esales("/remainings", payload)
+
+    def get_prices(self, product_ids: list[int], retail_shop_id: int) -> list[dict[str, Any]]:
+        """Shop prices via ESales ``/price``: rows have itemId, fee, discount, netOfFee, consumerFee (rial).
+
+        ``consumerFee`` is the VAT-inclusive list price; ``netOfFee`` is after ``discount``, pre-VAT.
+        """
+        payload = {
+            "customerId": settings.rahkaran_default_customer_id,
+            "retailShopId": retail_shop_id,
+            "items": [
+                {"itemId": product_id, "productId": product_id, "unitId": 1, "quantity": 1}
+                for product_id in product_ids
+            ],
+        }
+        return self._esales("/price", payload)
 
     def _find_or_create_customer(self, order: dict[str, Any]) -> int:
         billing = order.get("billing") or {}

@@ -41,22 +41,20 @@ Idempotency is not implemented yet. RabbitMQ/Celery can redeliver a task after a
 Direct SQL status updates bypass WordPress/WooCommerce status-change hooks. The worker currently changes only `wp_posts.post_status` as requested.
 ## Rahkaran stock and price sync
 
-`app/services/stock_sync.py` keeps WooCommerce stock (and optionally regular prices) in line with Rahkaran. The `lara_sync` Compose service runs it: a Celery worker on the `rahkaran_sync` queue with an embedded beat, separate from the order worker.
+`app/services/stock_sync.py` keeps WooCommerce stock and prices in line with Rahkaran, using the same ESales calls as the previous Laravel integration (`ShopsSyncController`). The `lara_sync` Compose service runs it: a Celery worker on the `rahkaran_sync` queue with an embedded beat, separate from the order worker. It does not read or change orders.
 
-- **stock** (every `SYNC_STOCK_INTERVAL_SECONDS`, default 180): for every published product/variation with a SKU and managed stock, reads `GetRemainingQuantityInfo` and sums the stores in `SYNC_STOCK_STORE_IDS` (default `RAHKARAN_INVENTORY_ID`). Negative quantities count as 0; failed lookups are skipped, never zeroed. About 75 s for ~6,000 products.
-- **catalog** (every `SYNC_CATALOG_INTERVAL_SECONDS`, default 900): reads all Rahkaran products (`GetProducts`), caches barcode → productId in `SYNC_STATE_DIR`, and with `SYNC_PRICES=true` sets `regular_price = fee × (1 + VAT) ÷ RAHKARAN_AMOUNT_MULTIPLIER`. Rahkaran applies 9% or 10% VAT per product and the result is a round number, but the API does not expose the rate, so each rate in `SYNC_VAT_RATES` is tried and the one landing on a step in `SYNC_PRICE_ROUND_RIAL` is used (see `site_price`). Products where no rate gives a round price are reported, not changed. Changes larger than `SYNC_MAX_PRICE_CHANGE_RATIO` are skipped and reported. Sale prices are never touched.
+- **stock** (every `SYNC_STOCK_INTERVAL_SECONDS`, default 180): for every published product/variation with a SKU and managed stock, reads ESales `/remainings` for the stores in `SYNC_STOCK_STORE_IDS` (default `27,18`: Doman + Sana) and sets stock to their sum (never below 0). Failed lookups are skipped, never zeroed.
+- **catalog** (every `SYNC_CATALOG_INTERVAL_SECONDS`, default 900): reads all Rahkaran products (`GetProducts`) and caches barcode → productId in `SYNC_STATE_DIR`. With `SYNC_PRICES=true` it reads ESales `/price` for retail shop `SYNC_RETAIL_SHOP_ID` (default 4) and sets `regular_price = consumerFee ÷ RAHKARAN_AMOUNT_MULTIPLIER` (VAT already included, 9% or 10% per product). When Rahkaran returns a `discount`, `sale_price = netOfFee × consumerFee ÷ fee ÷ multiplier` (the product's own VAT ratio); otherwise the sale price is cleared (`SYNC_SALE_PRICES=false` leaves sale prices alone). Products whose regular price would move by more than `SYNC_MAX_PRICE_CHANGE_RATIO` are skipped and reported.
 
-The site SKU is the Rahkaran barcode. Rahkaran handles one request per session at a time, so the sync logs in `SYNC_RAHKARAN_SESSIONS` sessions and spreads the requests over them.
+The site SKU is the Rahkaran barcode. Requests go 100 products at a time (`SYNC_BATCH_SIZE`); Rahkaran handles one request per session at a time, so the sync logs in `SYNC_RAHKARAN_SESSIONS` sessions and spreads the batches over them.
 
-Writes go through the WooCommerce REST API (batch endpoints) so WooCommerce updates stock status and its caches. Nothing is written unless `SYNC_APPLY=true` and `WOOCOMMERCE_CONSUMER_KEY`/`WOOCOMMERCE_CONSUMER_SECRET` are set (WooCommerce → Settings → Advanced → REST API, Read/Write). Each run logs a report and writes it to `SYNC_STATE_DIR/last_<job>.json`.
+Writes go through the WooCommerce REST API (batch endpoints) so WooCommerce updates stock status and its caches. Nothing is written unless `SYNC_APPLY=true` and `WOOCOMMERCE_CONSUMER_KEY`/`WOOCOMMERCE_CONSUMER_SECRET` are set (WooCommerce → Settings → Advanced → REST API, Read/Write). Price sync also needs `SYNC_PRICES=true`. Each run logs a report and writes it to `SYNC_STATE_DIR/last_<job>.json`.
 
 Run one job by hand (dry-run unless `--apply`):
 
 ```powershell
 docker compose --env-file .\Lara_webhook\.env run --rm lara_sync python -m app.services.stock_sync stock
 ```
-
-Price sync is off by default (`SYNC_PRICES=false`). Prices are read with the cashier register configured by `RAHKARAN_MACHINE_NAME`; a dry-run on live data left 49 differing prices, 15 changes over 50% and 10 products with no round price.
 
 ## Docker Compose from the parent directory
 

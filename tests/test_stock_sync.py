@@ -1,3 +1,4 @@
+import json
 from decimal import Decimal
 
 import httpx
@@ -6,14 +7,16 @@ from app.core.config import settings
 from app.services import stock_sync
 from app.services.rahkaran import RahkaranClient
 from app.services.stock_sync import (
-    CatalogEntry,
+    ShopPrice,
     SiteProduct,
+    Update,
     diff_prices,
     diff_stock,
     drop_variable_parents,
+    fetch_prices,
     fetch_quantities,
-    site_price,
-    store_quantity,
+    shop_price,
+    sum_remainings,
 )
 
 
@@ -31,51 +34,75 @@ def product(id=1, sku="111", manage_stock=True, stock=0, regular="100000", sale=
     )
 
 
-def test_site_price_matches_live_site_prices():
-    # Verified against the live site: Rahkaran fee (pre-VAT rial) -> site price (toman).
-    assert site_price(Decimal(999090)) == Decimal(109900)  # 10%
-    assert site_price(Decimal("12727272.727273")) == Decimal(1400000)  # 10%
-    assert site_price(Decimal(20183486)) == Decimal(2200000)  # 9%
+# --- prices (ESales /price rows seen on the live system) ---------------------------
 
 
-def test_site_price_none_when_no_rate_is_round():
-    assert site_price(Decimal(1234567)) is None
-    assert site_price(Decimal(37962963), current=Decimal(4100000)) is None
+def test_shop_price_uses_consumer_fee_with_its_own_vat():
+    # 9% product: fee 20,183,486 rial pre-VAT, consumerFee 22,000,000 rial.
+    row = {"itemId": 19814, "fee": 20183486.0, "discount": 0.0, "netOfFee": 20183486.0, "consumerFee": 22000000.0}
+    assert shop_price(row) == ShopPrice(Decimal(2200000), None)
 
 
-def test_site_price_finer_step_and_exact_match():
-    # Live examples: 5,412,385 * 1.09 = 5,899,499.65 rial -> 589,950 toman (50-toman step).
-    assert site_price(Decimal(5412385)) == Decimal(589950)
-    # Not round at any step, but the site already equals fee * 1.1 to the toman: keep it.
-    assert site_price(Decimal("16426573.2"), current=Decimal(1806923)) == Decimal(1806923)
-    assert site_price(Decimal("16426573.2")) is None
+def test_shop_price_sale_uses_product_vat_ratio():
+    # 10% product with a discount: 10,818,182 * 14,000,000 / 12,727,273 -> 11,900,000 rial.
+    row = {"itemId": 14125, "fee": 12727273.0, "discount": 1909091.0, "netOfFee": 10818182.0, "consumerFee": 14000000.0}
+    assert shop_price(row) == ShopPrice(Decimal(1400000), Decimal(1190000))
+    # Same discount on a 9% product must not be grossed up with 10%.
+    row9 = {"fee": 20183486.0, "discount": 2018349.0, "netOfFee": 18165137.0, "consumerFee": 22000000.0}
+    assert shop_price(row9).sale == Decimal(1980000)
 
 
-def test_site_price_prefers_current_price_when_both_rates_round():
-    # 11,000,000 rial: 10% -> 1,210,000 toman, 9% -> 1,199,000 toman; both round.
-    assert site_price(Decimal(11000000)) == Decimal(1210000)
-    assert site_price(Decimal(11000000), current=Decimal(1199000)) == Decimal(1199000)
+def test_shop_price_ignores_lower_net_without_discount_and_missing_price():
+    assert shop_price({"fee": 100, "discount": 0, "netOfFee": 50, "consumerFee": 110}).sale is None
+    assert shop_price({"fee": 0, "discount": 0, "netOfFee": 0, "consumerFee": 0}) is None
 
 
-def test_store_quantity_sums_configured_stores_and_clamps():
-    rows = [
-        {"StoreID": 1, "RemainingQuantity": 90},
-        {"StoreID": 4, "RemainingQuantity": 38.0},
-        {"StoreID": 18, "RemainingQuantity": 5},
+def test_diff_prices_default_leaves_sale_prices_alone():
+    prices = {"c": ShopPrice(Decimal(1400000), Decimal(1190000))}
+    products = [product(id=3, sku="c", regular="1300000", sale="840000")]
+    updates, _ = diff_prices(products, prices)
+    assert [(u.field, u.new) for u in updates] == [("regular_price", Decimal(1400000))]
+
+
+def test_diff_prices_updates_regular_and_sale_and_skips_large_jumps(monkeypatch):
+    monkeypatch.setattr(settings, "sync_sale_prices", True)
+    prices = {
+        "a": ShopPrice(Decimal(109900), None),
+        "b": ShopPrice(Decimal(109900), None),
+        "c": ShopPrice(Decimal(1400000), Decimal(1190000)),
+        "d": ShopPrice(Decimal(109900), None),
+        "e": ShopPrice(Decimal(500000), None),
+    }
+    products = [
+        product(id=1, sku="a", regular="100000"),                # regular changes
+        product(id=2, sku="b", regular="109900"),                # in sync
+        product(id=3, sku="c", regular="1400000"),               # sale appears
+        product(id=4, sku="d", regular="20000"),                 # +449%: skipped
+        product(id=5, sku="e", regular="500000", sale="450000"),  # sale ended: cleared
+        product(id=6, sku="zz", regular="1"),                    # not in Rahkaran
     ]
-    assert store_quantity(rows, [4]) == 38
-    assert store_quantity(rows, [4, 18]) == 43
-    assert store_quantity([{"StoreID": 4, "RemainingQuantity": None}], [4]) == 0
-    assert store_quantity([{"StoreID": 4, "RemainingQuantity": -3}, {"StoreID": 18, "RemainingQuantity": 2}], [4, 18]) == 2
-    assert store_quantity([{"StoreID": 1, "RemainingQuantity": 5}], [4]) == 0
-    assert store_quantity([{"StoreID": 4, "RemainingQuantity": 2.7}], [4]) == 2
+    updates, skipped = diff_prices(products, prices)
+    assert [(u.product.id, u.field, u.new) for u in updates] == [
+        (1, "regular_price", Decimal(109900)),
+        (3, "sale_price", Decimal(1190000)),
+        (5, "sale_price", None),
+    ]
+    assert [u.product.id for u in skipped] == [4]
 
 
-def test_stock_store_ids(monkeypatch):
-    monkeypatch.setattr(settings, "sync_stock_store_ids", "")
-    assert stock_sync.stock_store_ids() == [settings.rahkaran_inventory_id]
-    monkeypatch.setattr(settings, "sync_stock_store_ids", "4, 18")
-    assert stock_sync.stock_store_ids() == [4, 18]
+# --- stock ----------------------------------------------------------------------------
+
+
+def test_sum_remainings_sums_stores_then_clamps():
+    rows = [
+        {"productId": 14125, "storeId": 27, "remainings": 5.0},
+        {"productId": 14125, "storeId": 18, "remainings": 1.0},
+        {"productId": 7, "storeId": 27, "remainings": -3.0},
+        {"productId": 7, "storeId": 18, "remainings": 2.0},
+        {"productId": 8, "storeId": 27, "remainings": 2.7},
+        {"productId": None, "remainings": 4},
+    ]
+    assert sum_remainings(rows) == {14125: 6, 7: 0, 8: 2}
 
 
 def test_diff_stock_only_touches_managed_and_known_skus():
@@ -90,28 +117,6 @@ def test_diff_stock_only_touches_managed_and_known_skus():
     assert [(u.product.id, u.old, u.new) for u in updates] == [(1, 0, 38), (5, None, 0)]
 
 
-def test_diff_prices_skips_large_jumps_and_zero_fees():
-    catalog = {
-        "a": CatalogEntry(10, Decimal(999090)),  # -> 109900
-        "b": CatalogEntry(11, Decimal(999090)),
-        "c": CatalogEntry(12, Decimal(0)),
-        "d": CatalogEntry(13, Decimal(999090)),
-        "e": CatalogEntry(14, Decimal(999090)),
-    }
-    products = [
-        product(id=1, sku="a", regular="100000"),  # +9.9% -> update
-        product(id=2, sku="b", regular="109900"),  # equal -> nothing
-        product(id=3, sku="c", regular="5000"),    # no Rahkaran price -> nothing
-        product(id=4, sku="d", regular="20000"),   # +449% -> skipped
-        product(id=5, sku="e", regular=None),      # no price yet -> update
-        product(id=6, sku="zz", regular="1"),      # unknown SKU -> nothing
-    ]
-    updates, skipped, unresolved = diff_prices(products, catalog)
-    assert [(u.product.id, u.new) for u in updates] == [(1, Decimal(109900)), (5, Decimal(109900))]
-    assert [u.product.id for u in skipped] == [4]
-    assert unresolved == []
-
-
 def test_drop_variable_parents():
     products = [
         product(id=1, sku="parent"),
@@ -121,24 +126,54 @@ def test_drop_variable_parents():
     assert [p.id for p in drop_variable_parents(products, {1})] == [2, 3]
 
 
-def test_fetch_quantities_never_zeroes_failed_lookups(monkeypatch):
-    class FakeClient:
-        def get_remaining_quantities(self, product_id):
-            if product_id == 2:
-                raise httpx.ReadTimeout("slow")
-            return [{"StoreID": settings.rahkaran_inventory_id, "RemainingQuantity": product_id * 10}]
+class FakePool:
+    def __init__(self, fail_batch_with=None):
+        self.fail_batch_with = fail_batch_with
+        self.calls = []
 
-    quantities, failed = fetch_quantities(FakeClient(), {"a": 1, "b": 2, "c": 3, "a2": 1})
-    assert quantities == {"a": 10, "a2": 10, "c": 30}
-    assert failed == ["b"]
+    def get_remainings(self, product_ids, store_ids):
+        self.calls.append((list(product_ids), list(store_ids)))
+        if self.fail_batch_with in product_ids:
+            raise httpx.ReadTimeout("slow")
+        return [{"productId": p, "storeId": s, "remainings": p} for p in product_ids for s in store_ids]
+
+    def get_prices(self, product_ids, retail_shop_id):
+        return [{"itemId": p, "fee": 1000, "discount": 0, "netOfFee": 1000, "consumerFee": 1100}
+                for p in product_ids if p != 3]
+
+
+def test_fetch_quantities_batches_and_never_zeroes_failed_batches(monkeypatch):
+    monkeypatch.setattr(settings, "sync_batch_size", 2)
+    monkeypatch.setattr(settings, "sync_stock_store_ids", "27,18")
+    pool = FakePool(fail_batch_with=3)
+    quantities, failed = fetch_quantities(pool, {"a": 1, "a2": 1, "b": 2, "c": 3, "d": 4})
+    assert quantities == {"a": 2, "a2": 2, "b": 4}  # summed over two stores
+    assert sorted(failed) == ["c", "d"]  # products 3 and 4 shared the failed batch
+    assert sorted(len(ids) for ids, _ in pool.calls) == [2, 2]
+    assert all(stores == [27, 18] for _, stores in pool.calls)
+
+
+def test_fetch_prices_reports_products_without_price(monkeypatch):
+    monkeypatch.setattr(settings, "sync_batch_size", 100)
+    prices, missing = fetch_prices(FakePool(), {"a": 1, "b": 3})
+    assert prices == {"a": ShopPrice(Decimal(110), None)}
+    assert missing == ["b"]
 
 
 def test_catalog_round_trip(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "sync_state_dir", str(tmp_path))
-    stock_sync.save_catalog({"123": CatalogEntry(7, Decimal("999090.5"))})
-    catalog, built_at = stock_sync.load_catalog()
-    assert catalog == {"123": CatalogEntry(7, Decimal("999090.5"))}
-    assert built_at > 0
+    stock_sync.save_catalog({"123": 7})
+    assert stock_sync.load_catalog() == {"123": 7}
+
+
+def test_stock_store_ids(monkeypatch):
+    monkeypatch.setattr(settings, "sync_stock_store_ids", "")
+    assert stock_sync.stock_store_ids() == [settings.rahkaran_inventory_id]
+    monkeypatch.setattr(settings, "sync_stock_store_ids", "27, 18")
+    assert stock_sync.stock_store_ids() == [27, 18]
+
+
+# --- Rahkaran client ------------------------------------------------------------------
 
 
 def _client_with(handler):
@@ -147,19 +182,46 @@ def _client_with(handler):
     return client
 
 
-def test_read_relogs_once_when_session_expired(monkeypatch):
-    calls = {"stock": 0, "login": 0}
+def test_get_remainings_payload_and_relogin(monkeypatch):
+    calls = {"post": 0, "login": 0}
+    seen = []
 
     def handler(request):
-        calls["stock"] += 1
-        if calls["stock"] == 1:
+        calls["post"] += 1
+        if calls["post"] == 1:
             return httpx.Response(401)
-        return httpx.Response(200, json={"result": [{"StoreID": 4, "RemainingQuantity": 3}]})
+        seen.append((request.url.path, json.loads(request.content)))
+        return httpx.Response(200, json={"result": [{"productId": 5, "storeId": 27, "remainings": 3.0}],
+                                         "metadata": {"isSuccessfull": True}})
 
     client = _client_with(handler)
     monkeypatch.setattr(client, "_login", lambda: calls.__setitem__("login", calls["login"] + 1))
-    assert client.get_remaining_quantities(5) == [{"StoreID": 4, "RemainingQuantity": 3}]
-    assert calls == {"stock": 2, "login": 1}
+    assert client.get_remainings([5], [27, 18]) == [{"productId": 5, "storeId": 27, "remainings": 3.0}]
+    assert calls == {"post": 2, "login": 1}
+    assert seen == [("/Services/Retail/ESales.svc/remainings",
+                     {"productRemainingDatas": [{"productId": 5, "storeId": 27}, {"productId": 5, "storeId": 18}]})]
+
+
+def test_get_prices_payload_and_failure():
+    seen = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        seen.append(body)
+        if body["retailShopId"] == 99:
+            return httpx.Response(200, json={"result": None, "metadata": {"isSuccessfull": False, "errorMessage": "x"}})
+        return httpx.Response(200, json={"result": [{"itemId": 9}], "metadata": {"isSuccessfull": True}})
+
+    client = _client_with(handler)
+    assert client.get_prices([9], 4) == [{"itemId": 9}]
+    assert seen[0]["items"] == [{"itemId": 9, "productId": 9, "unitId": 1, "quantity": 1}]
+    assert seen[0]["retailShopId"] == 4
+    try:
+        client.get_prices([9], 99)
+    except stock_sync.RahkaranError as exc:
+        assert "x" in str(exc)
+    else:
+        raise AssertionError("expected RahkaranError")
 
 
 def test_product_by_barcode_shapes():
@@ -187,14 +249,15 @@ def test_iter_products_pages_until_short_page():
     assert [p["productId"] for p in client.iter_products(page_size=2)] == [1, 2, 3]
 
 
-def test_woocommerce_writer_groups_variations(monkeypatch):
+# --- WooCommerce writer -----------------------------------------------------------------
+
+
+def test_woocommerce_writer_groups_variations_and_clears_sale(monkeypatch):
     monkeypatch.setattr(settings, "woocommerce_consumer_key", "ck")
     monkeypatch.setattr(settings, "woocommerce_consumer_secret", "cs")
     seen = []
 
     def handler(request):
-        import json
-
         body = json.loads(request.content)
         seen.append((request.url.path, request.headers.get("x-forwarded-proto"), body))
         update = [{"id": i["id"]} for i in body["update"]]
@@ -211,12 +274,13 @@ def test_woocommerce_writer_groups_variations(monkeypatch):
     simple = product(id=1, sku="a")
     variation = product(id=2, sku="v", post_type="product_variation", parent_id=9)
     accepted, errors = writer.apply([
-        stock_sync.Update(simple, "stock_quantity", 0, 4),
-        stock_sync.Update(simple, "regular_price", Decimal(1), Decimal(109900)),
-        stock_sync.Update(variation, "stock_quantity", 1, 0),
+        Update(simple, "stock_quantity", 0, 4),
+        Update(simple, "regular_price", Decimal(1), Decimal(109900)),
+        Update(simple, "sale_price", Decimal(90000), None),
+        Update(variation, "stock_quantity", 1, 0),
     ])
     assert ("/wp-json/wc/v3/products/batch", "https",
-            {"update": [{"id": 1, "stock_quantity": 4, "regular_price": "109900"}]}) in seen
+            {"update": [{"id": 1, "stock_quantity": 4, "regular_price": "109900", "sale_price": ""}]}) in seen
     assert ("/wp-json/wc/v3/products/9/variations/batch", "https",
             {"update": [{"id": 2, "stock_quantity": 0}]}) in seen
     assert accepted == 1
