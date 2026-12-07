@@ -11,6 +11,10 @@ changes:
 * variable-product parents: ``_price``, ``_stock_status``, their lookup row and
   visibility term are recomputed from the variations, and the
   ``wc_var_prices`` transients are deleted.
+* caches that would keep showing the old price or stock (``clear_caches``): the Boom
+  theme's rendered product boxes (``_transient_boom_*``), WooCommerce's on-sale list
+  (``wc_products_onsale``) and the product query-cache versions. WooCommerce does this
+  itself when a product is saved; direct writes skip those hooks.
 
 Updates use one ``UPDATE ... CASE`` per column per chunk, and each chunk is one
 transaction: a failure rolls the whole chunk back.
@@ -18,12 +22,13 @@ transaction: a failure rolls the whole chunk back.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Iterable
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import case, delete, func, insert, select, update
+from sqlalchemy import case, delete, func, insert, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -296,6 +301,34 @@ def sync_parents(session: Session, parent_ids: set[int], term_id: int | None) ->
     )
 
 
+CACHE_PREFIXES = ("_transient_boom_", "_transient_timeout_boom_")
+CACHE_OPTIONS = ("_transient_wc_products_onsale", "_transient_timeout_wc_products_onsale")
+TRANSIENT_VERSIONS = ("_transient_product-transient-version", "_transient_product_query-transient-version")
+
+
+def clear_caches(session: Session) -> int:
+    """Drop cached product HTML/lists and bump WooCommerce's product cache versions.
+
+    Returns the number of deleted cache rows. Everything removed is rebuilt on the next
+    page view.
+    """
+    name = WordPressOption.option_name
+    deleted = session.execute(
+        delete(WordPressOption)
+        .where(or_(name.in_(CACHE_OPTIONS), *(name.startswith(p, autoescape=True) for p in CACHE_PREFIXES)))
+        .execution_options(synchronize_session=False)
+    ).rowcount
+    # Same as WC_Cache_Helper::get_transient_version(..., true): a new version makes every
+    # cached product query stale.
+    session.execute(
+        update(WordPressOption)
+        .where(name.in_(TRANSIENT_VERSIONS))
+        .values(option_value=str(int(time.time())))
+        .execution_options(synchronize_session=False)
+    )
+    return deleted
+
+
 # --- entry point -------------------------------------------------------------------
 
 
@@ -318,4 +351,11 @@ def apply_updates(session: Session, updates: list[Any]) -> tuple[int, list[str]]
         except Exception as exc:  # noqa: BLE001 - report the chunk and continue with the next
             session.rollback()
             errors.append(f"products {chunk[0].id}..{chunk[-1].id}: {exc}")
+    if written:
+        try:
+            clear_caches(session)
+            session.commit()
+        except Exception as exc:  # noqa: BLE001 - the data is written; only the caches are stale
+            session.rollback()
+            errors.append(f"clearing caches: {exc}")
     return written, errors

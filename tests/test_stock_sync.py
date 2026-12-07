@@ -461,6 +461,11 @@ def _wordpress_db():
         WordPressTermTaxonomy(term_taxonomy_id=9, term_id=7, taxonomy="product_visibility", count=0),
         WordPressOption(option_name="_transient_wc_var_prices_10", option_value="x"),
         WordPressOption(option_name="unrelated", option_value="keep"),
+        WordPressOption(option_name="_transient_boom_pre_abc", option_value="<old price html>"),
+        WordPressOption(option_name="_transient_timeout_boom_pre_abc", option_value="1"),
+        WordPressOption(option_name="_transient_wc_products_onsale", option_value="a:0:{}"),
+        WordPressOption(option_name="_transient_product-transient-version", option_value="1"),
+        WordPressOption(option_name="boomerang_setting", option_value="keep"),  # not a boom_ transient
     ])
     meta = {
         1: {"_sku": "A", "_manage_stock": "yes", "_stock": "3", "_regular_price": "100", "_price": "100"},
@@ -540,4 +545,7 @@ def test_apply_updates_writes_meta_lookup_visibility_and_parents(monkeypatch):
     tagged = set(session.scalars(select(WordPressTermRelationship.object_id)))
     assert tagged == {1, 11}
     assert session.scalar(select(WordPressTermTaxonomy.count)) == 2
-    assert set(session.scalars(select(WordPressOption.option_name))) == {"unrelated"}
+    options = dict(session.execute(select(WordPressOption.option_name, WordPressOption.option_value)).all())
+    # var-prices transient, Boom's cached product HTML and the on-sale list are gone
+    assert set(options) == {"unrelated", "boomerang_setting", "_transient_product-transient-version"}
+    assert options["_transient_product-transient-version"] != "1"  # product caches invalidated
