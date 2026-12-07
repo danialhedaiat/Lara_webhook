@@ -143,15 +143,18 @@ class RahkaranClient:
         """Every retail product (productId, productNumber=barcode, fee in pre-VAT rial)."""
         page = 1
         while True:
-            items = self._read(self.PRODUCTS_PATH, {"input": "", "page": page, "count": page_size})
-            if not isinstance(items, list):
-                raise RahkaranError("Rahkaran GetProducts did not return a list")
-            for item in items:
-                if isinstance(item, dict):
-                    yield item
+            items = self.get_products_page(page, page_size)
+            yield from items
             if len(items) < page_size:
                 return
             page += 1
+
+    def get_products_page(self, page: int, page_size: int = 500) -> list[dict[str, Any]]:
+        """One page of ``GetProducts`` (1-based); a short page is the last one."""
+        items = self._read(self.PRODUCTS_PATH, {"input": "", "page": page, "count": page_size})
+        if not isinstance(items, list):
+            raise RahkaranError("Rahkaran GetProducts did not return a list")
+        return [item for item in items if isinstance(item, dict)]
 
     def get_product_by_barcode(self, barcode: str) -> dict[str, Any] | None:
         result = self._read(self.PRODUCT_BY_BARCODE_PATH, {"barcode": barcode, "page": 1, "count": 5})

@@ -6,8 +6,8 @@ ESales services:
 * stock: for every published WooCommerce product/variation with a SKU and managed
   stock, reads ESales ``/remainings`` for the stores in ``SYNC_STOCK_STORE_IDS``
   (Doman 27 + Sana 18), sums them and updates the ones that differ.
-* catalog: reads every Rahkaran retail product (barcode -> productId), caches the map
-  in ``SYNC_STATE_DIR`` and, when ``SYNC_PRICES`` is on, reads ESales ``/price`` for
+* catalog: reads every Rahkaran retail product (barcode -> productId; pages fetched in
+  parallel), caches the map in Redis (``app/services/sync_cache.py``) and, when ``SYNC_PRICES`` is on, reads ESales ``/price`` for
   ``SYNC_RETAIL_SHOP_ID`` and updates regular and sale prices that differ.
 
 The site SKU is the Rahkaran barcode (``productNumber``). ``/price`` returns rial:
@@ -26,7 +26,6 @@ import argparse
 import contextlib
 import json
 import logging
-import os
 import queue
 import time
 from collections import defaultdict
@@ -44,6 +43,7 @@ from sqlalchemy.orm import Session, aliased
 from app.core.config import settings
 from app.models.wordpress import WordPressPost, WordPressPostMeta
 from app.services.rahkaran import RahkaranClient, RahkaranError
+from app.services.sync_cache import SyncCache
 from app.services.wc_db_writer import apply_updates
 
 try:  # Linux containers; the lock is a no-op where fcntl is missing (Windows dev).
@@ -53,7 +53,6 @@ except ImportError:  # pragma: no cover
 
 logger = logging.getLogger(__name__)
 
-CATALOG_FILE = "rahkaran_catalog.json"
 WC_BATCH_SIZE = 100
 SAMPLE_SIZE = 20
 
@@ -262,7 +261,7 @@ def state_dir() -> Path:
 def build_catalog(client: RahkaranPool) -> dict[str, int]:
     """Barcode (``productNumber``) -> Rahkaran productId for every retail product."""
     catalog: dict[str, int] = {}
-    for item in client.iter_products(settings.sync_products_page_size):
+    for item in client.fetch_products(settings.sync_products_page_size):
         barcode = str(item.get("productNumber") or "").strip()
         try:
             product_id = int(item.get("productId"))
@@ -271,22 +270,6 @@ def build_catalog(client: RahkaranPool) -> dict[str, int]:
         if barcode:
             catalog[barcode] = product_id
     return catalog
-
-
-def save_catalog(catalog: dict[str, int]) -> None:
-    path = state_dir() / CATALOG_FILE
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"built_at": time.time(), "products": catalog}), encoding="utf-8")
-    os.replace(tmp, path)
-
-
-def load_catalog() -> dict[str, int] | None:
-    path = Path(settings.sync_state_dir) / CATALOG_FILE
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return {str(k): int(v) for k, v in data["products"].items()}
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return None
 
 
 class RahkaranPool:
@@ -317,8 +300,25 @@ class RahkaranPool:
         finally:
             self._free.put(client)
 
-    def iter_products(self, page_size: int) -> Iterator[dict[str, Any]]:
-        return self.clients[0].iter_products(page_size)
+    def fetch_products(self, page_size: int) -> list[dict[str, Any]]:
+        """Every ``GetProducts`` page, one wave of pages per round across all sessions.
+
+        The total is unknown up front, so pages are requested ``len(clients)`` at a time
+        until a wave contains a short page. Any failed page fails the whole fetch: a
+        partial catalog would make products look unknown to Rahkaran.
+        """
+        products: list[dict[str, Any]] = []
+        wave = len(self.clients)
+        first = 1
+        with ThreadPoolExecutor(max_workers=wave) as pool:
+            while True:
+                pages = range(first, first + wave)
+                results = list(pool.map(lambda page: self._call("get_products_page", page, page_size), pages))
+                for items in results:
+                    products.extend(items)
+                    if len(items) < page_size:
+                        return products
+                first += wave
 
     def get_product_by_barcode(self, barcode: str) -> dict[str, Any] | None:
         return self._call("get_product_by_barcode", barcode)
@@ -328,6 +328,18 @@ class RahkaranPool:
 
     def get_prices(self, product_ids: list[int], retail_shop_id: int) -> list[dict[str, Any]]:
         return self._call("get_prices", product_ids, retail_shop_id)
+
+
+def _stopwatch(timings: dict[str, float]) -> Callable[[str], None]:
+    """``lap(name)`` records the seconds since the previous lap under ``name``."""
+    last = [time.monotonic()]
+
+    def lap(name: str) -> None:
+        now = time.monotonic()
+        timings[name] = round(now - last[0], 1)
+        last[0] = now
+
+    return lap
 
 
 def _parallel(fn: Callable[[Any], Any], items: list[Any]) -> Iterator[tuple[Any, Any, Exception | None]]:
@@ -341,15 +353,33 @@ def _parallel(fn: Callable[[Any], Any], items: list[Any]) -> Iterator[tuple[Any,
         yield from pool.map(call, items)
 
 
-def resolve_missing(client: RahkaranPool, catalog: dict[str, int], skus: Iterable[str]) -> int:
-    """Look up site SKUs absent from the catalog by barcode; returns how many were found."""
+def resolve_missing(
+    client: RahkaranPool, catalog: dict[str, int], skus: Iterable[str], cache: SyncCache | None = None
+) -> int:
+    """Look up site SKUs absent from the catalog by barcode; returns how many were found.
+
+    With a cache, earlier answers (found or not found) are reused and only new SKUs go
+    to Rahkaran. Failed lookups are not remembered, so they are retried next run.
+    """
     missing = sorted({sku for sku in skus if sku not in catalog})
-    found = 0
-    for sku, product, error in _parallel(client.get_product_by_barcode, missing):
-        if error is None and product:
-            catalog[sku] = int(product["productId"])
-            found += 1
-    return found
+    known_missing: set[str] = set()
+    if cache is not None:
+        cached, known_missing = cache.cached_barcodes(missing)
+        catalog.update(cached)
+    to_ask = [sku for sku in missing if sku not in catalog and sku not in known_missing]
+    found: dict[str, int] = {}
+    not_found: list[str] = []
+    for sku, product, error in _parallel(client.get_product_by_barcode, to_ask):
+        if error is not None:
+            continue
+        if product:
+            found[sku] = int(product["productId"])
+        else:
+            not_found.append(sku)
+    catalog.update(found)
+    if cache is not None:
+        cache.remember_barcodes(found, not_found)
+    return sum(1 for sku in missing if sku in catalog)
 
 
 def _by_product(sku_to_product_id: dict[str, int]) -> dict[int, list[str]]:
@@ -450,24 +480,32 @@ def job_lock(name: str) -> Iterator[bool]:
 def run_catalog_sync(session: Session, apply: bool | None = None) -> dict[str, Any]:
     apply = settings.sync_apply if apply is None else apply
     started = time.monotonic()
+    timings: dict[str, float] = {}
+    lap = _stopwatch(timings)
+    cache = SyncCache()
     products = load_site_products(session)
     client = RahkaranPool(settings.sync_rahkaran_sessions, timeout=120.0)
     try:
         client.login()
+        lap("login")
         catalog = build_catalog(client)
-        found = resolve_missing(client, catalog, (p.sku for p in products))
-        save_catalog(catalog)
+        lap("products")
+        found = resolve_missing(client, catalog, (p.sku for p in products), cache)
+        lap("barcode_lookups")
+        cached = cache.save_catalog(catalog)
         report: dict[str, Any] = {
             "job": "catalog",
             "rahkaran_products": len(catalog),
             "site_products": len(products),
             "matched_by_barcode_lookup": found,
             "unmatched_skus": sum(1 for p in products if p.sku not in catalog),
+            "catalog_cached": cached,
             "prices_enabled": settings.sync_prices,
         }
         if settings.sync_prices:
             sku_to_product_id = {p.sku: catalog[p.sku] for p in products if p.sku in catalog}
             prices, no_price = fetch_prices(client, sku_to_product_id)
+            lap("prices")
     finally:
         client.close()
 
@@ -485,6 +523,8 @@ def run_catalog_sync(session: Session, apply: bool | None = None) -> dict[str, A
             price_changes_sample=_sample(updates),
         )
         _apply(session, updates, report, apply)
+        lap("write")
+    report["timings"] = timings
     report["seconds"] = round(time.monotonic() - started, 1)
     _write_report("catalog", report)
     return report
@@ -498,9 +538,10 @@ def run_stock_sync(session: Session, apply: bool | None = None) -> dict[str, Any
     client = RahkaranPool(settings.sync_rahkaran_sessions, timeout=60.0)
     try:
         client.login()
-        # Without a catalog yet, every SKU is resolved by barcode (slower first run).
-        catalog = load_catalog() or {}
-        resolve_missing(client, catalog, (p.sku for p in managed))
+        # Without a cached catalog every SKU is resolved by barcode (slower first run).
+        cache = SyncCache()
+        catalog = cache.load_catalog()
+        resolve_missing(client, catalog, (p.sku for p in managed), cache)
         sku_to_product_id = {p.sku: catalog[p.sku] for p in managed if p.sku in catalog}
         quantities, failed = fetch_quantities(client, sku_to_product_id)
     finally:

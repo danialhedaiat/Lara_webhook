@@ -161,10 +161,127 @@ def test_fetch_prices_reports_products_without_price(monkeypatch):
     assert missing == ["b"]
 
 
-def test_catalog_round_trip(tmp_path, monkeypatch):
-    monkeypatch.setattr(settings, "sync_state_dir", str(tmp_path))
-    stock_sync.save_catalog({"123": 7})
-    assert stock_sync.load_catalog() == {"123": 7}
+class FakeRedis:
+    """The handful of Redis commands SyncCache uses, kept in dicts (values as str)."""
+
+    def __init__(self, broken=False):
+        self.hashes, self.strings, self.ttl, self.broken = {}, {}, {}, broken
+
+    def _check(self):
+        if self.broken:
+            import redis
+
+            raise redis.ConnectionError("down")
+
+    def pipeline(self):
+        return FakePipeline(self)
+
+    def hgetall(self, key):
+        self._check()
+        return dict(self.hashes.get(key, {}))
+
+    def hmget(self, key, fields):
+        self._check()
+        return [self.hashes.get(key, {}).get(f) for f in fields]
+
+    def mget(self, keys):
+        self._check()
+        return [self.strings.get(k) for k in keys]
+
+
+class FakePipeline:
+    def __init__(self, r):
+        self.r, self.ops = r, []
+
+    def __getattr__(self, name):
+        return lambda *args, **kwargs: self.ops.append((name, args, kwargs))
+
+    def execute(self):
+        self.r._check()
+        for name, args, kwargs in self.ops:
+            if name == "delete":
+                self.r.hashes.pop(args[0], None)
+            elif name == "hset":
+                self.r.hashes.setdefault(args[0], {}).update({k: str(v) for k, v in kwargs["mapping"].items()})
+            elif name == "rename":
+                self.r.hashes[args[1]] = self.r.hashes.pop(args[0])
+            elif name == "expire":
+                self.r.ttl.setdefault(args[0], args[1])
+            elif name == "set":
+                self.r.strings[args[0]] = args[1]
+                self.r.ttl[args[0]] = kwargs["ex"]
+
+
+def test_cache_catalog_round_trip_replaces_the_old_map():
+    from app.services.sync_cache import SyncCache
+
+    cache = SyncCache(FakeRedis())
+    assert cache.load_catalog() == {}
+    assert cache.save_catalog({"123": 7, "456": 8})
+    assert cache.save_catalog({"123": 9})
+    assert cache.load_catalog() == {"123": 9}
+
+
+def test_cache_degrades_to_nothing_when_redis_is_down():
+    from app.services.sync_cache import SyncCache
+
+    cache = SyncCache(FakeRedis(broken=True))
+    assert cache.load_catalog() == {}
+    assert cache.save_catalog({"1": 1}) is False
+    assert cache.cached_barcodes(["a"]) == ({}, set())
+    cache.remember_barcodes({"a": 1}, ["b"])  # no exception
+
+
+class BarcodePool:
+    def __init__(self, known, failing=()):
+        self.known, self.failing, self.asked = known, set(failing), []
+
+    def get_product_by_barcode(self, barcode):
+        self.asked.append(barcode)
+        if barcode in self.failing:
+            raise httpx.ReadTimeout("slow")
+        return {"productId": self.known[barcode]} if barcode in self.known else None
+
+
+def test_resolve_missing_asks_rahkaran_once_then_uses_the_cache():
+    from app.services.sync_cache import SyncCache
+
+    cache = SyncCache(FakeRedis())
+    pool = BarcodePool({"b": 2, "c": 3}, failing={"d"})
+    catalog = {"a": 1}
+    assert stock_sync.resolve_missing(pool, catalog, ["a", "b", "c", "x", "d"], cache) == 2
+    assert catalog == {"a": 1, "b": 2, "c": 3}
+    assert sorted(pool.asked) == ["b", "c", "d", "x"]
+
+    pool.asked.clear()
+    catalog = {"a": 1}
+    assert stock_sync.resolve_missing(pool, catalog, ["a", "b", "c", "x", "d"], cache) == 2
+    assert catalog == {"a": 1, "b": 2, "c": 3}
+    assert pool.asked == ["d"]  # found and known-missing come from the cache; the failure is retried
+
+
+def test_fetch_products_reads_pages_in_waves_until_a_short_page():
+    class Client:
+        def __init__(self, asked):
+            self.asked = asked
+
+        def get_products_page(self, page, page_size):
+            self.asked.append(page)
+            total = 7  # 3 full pages of 2, then a page of 1
+            start = (page - 1) * page_size
+            return [{"productId": i} for i in range(start + 1, min(start + page_size, total) + 1)]
+
+    asked = []
+    pool = stock_sync.RahkaranPool.__new__(stock_sync.RahkaranPool)
+    pool.clients = [Client(asked), Client(asked)]
+    import queue
+
+    pool._free = queue.Queue()
+    for c in pool.clients:
+        pool._free.put(c)
+    products = pool.fetch_products(page_size=2)
+    assert [p["productId"] for p in products] == list(range(1, 8))
+    assert sorted(asked) == [1, 2, 3, 4]  # two waves of two pages
 
 
 def test_stock_store_ids(monkeypatch):

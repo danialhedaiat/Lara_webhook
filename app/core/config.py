@@ -60,6 +60,8 @@ class Settings(BaseSettings):
     sync_catalog_interval_seconds: int = 900
     sync_products_page_size: int = 500
     sync_state_dir: str = "/tmp/lara_sync"
+    # Cache for the sync's barcode -> product map (docker-compose sets redis://redis:6379/0).
+    redis_url: str = "redis://127.0.0.1:6379/0"
 
     @property
     def celery_broker_url(self) -> str:
