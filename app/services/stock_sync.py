@@ -158,30 +158,18 @@ def diff_stock(products: Iterable[SiteProduct], quantities: dict[str, int]) -> l
     return updates
 
 
-def diff_prices(
-    products: Iterable[SiteProduct], prices: dict[str, ShopPrice]
-) -> tuple[list[Update], list[Update]]:
-    """Return (updates, skipped). A product whose regular price would move by more than
-    ``SYNC_MAX_PRICE_CHANGE_RATIO`` is skipped entirely (regular and sale)."""
+def diff_prices(products: Iterable[SiteProduct], prices: dict[str, ShopPrice]) -> list[Update]:
+    """Every regular (and, with ``SYNC_SALE_PRICES``, sale) price that differs from Rahkaran."""
     updates: list[Update] = []
-    skipped: list[Update] = []
     for product in products:
         price = prices.get(product.sku)
         if price is None:
             continue
-        changes = []
         if product.regular_price != price.regular:
-            changes.append(Update(product, "regular_price", product.regular_price, price.regular))
+            updates.append(Update(product, "regular_price", product.regular_price, price.regular))
         if settings.sync_sale_prices and product.sale_price != price.sale:
-            changes.append(Update(product, "sale_price", product.sale_price, price.sale))
-        if not changes:
-            continue
-        current = product.regular_price
-        if current and abs(price.regular - current) / current > settings.sync_max_price_change_ratio:
-            skipped.extend(changes)
-        else:
-            updates.extend(changes)
-    return updates, skipped
+            updates.append(Update(product, "sale_price", product.sale_price, price.sale))
+    return updates
 
 
 def chunks(items: list[Any], size: int) -> list[list[Any]]:
@@ -521,16 +509,17 @@ def run_catalog_sync(session: Session, apply: bool | None = None) -> dict[str, A
         client.close()
 
     if settings.sync_prices:
-        updates, skipped = diff_prices(products, prices)
+        updates = diff_prices(products, prices)
         report.update(
             retail_shop_id=settings.sync_retail_shop_id,
             no_rahkaran_price=len(no_price),
             products_with_sale=sum(1 for p in prices.values() if p.sale is not None),
             regular_price_changes=sum(1 for u in updates if u.field == "regular_price"),
             sale_price_changes=sum(1 for u in updates if u.field == "sale_price"),
+            sale_added=sum(1 for u in updates if u.field == "sale_price" and u.old is None),
+            sale_changed=sum(1 for u in updates if u.field == "sale_price" and None not in (u.old, u.new)),
+            sale_removed=sum(1 for u in updates if u.field == "sale_price" and u.new is None),
             price_changes_sample=_sample(updates),
-            skipped_too_large=len({u.product.id for u in skipped}),
-            skipped_sample=_sample(skipped),
         )
         _apply(updates, report, apply)
     report["seconds"] = round(time.monotonic() - started, 1)

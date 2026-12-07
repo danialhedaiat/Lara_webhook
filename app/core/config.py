@@ -50,7 +50,7 @@ class Settings(BaseSettings):
     sync_stock_store_ids: str = "27,18"
     # Retail shop whose prices the site uses (ESales /price).
     sync_retail_shop_id: int = 4
-    sync_sale_prices: bool = False
+    sync_sale_prices: bool = True
     # Products per ESales /remainings or /price request.
     sync_batch_size: int = 100
     sync_concurrency: int = 10
@@ -59,8 +59,6 @@ class Settings(BaseSettings):
     sync_stock_interval_seconds: int = 180
     sync_catalog_interval_seconds: int = 900
     sync_products_page_size: int = 500
-    # Price changes larger than this fraction of the current price are skipped and reported.
-    sync_max_price_change_ratio: Decimal = Decimal("0.5")
     sync_state_dir: str = "/tmp/lara_sync"
     woocommerce_api_url: str = "http://wordpress"
     woocommerce_consumer_key: str = ""

@@ -57,14 +57,15 @@ def test_shop_price_ignores_lower_net_without_discount_and_missing_price():
     assert shop_price({"fee": 0, "discount": 0, "netOfFee": 0, "consumerFee": 0}) is None
 
 
-def test_diff_prices_default_leaves_sale_prices_alone():
+def test_diff_prices_can_leave_sale_prices_alone(monkeypatch):
+    monkeypatch.setattr(settings, "sync_sale_prices", False)
     prices = {"c": ShopPrice(Decimal(1400000), Decimal(1190000))}
     products = [product(id=3, sku="c", regular="1300000", sale="840000")]
-    updates, _ = diff_prices(products, prices)
+    updates = diff_prices(products, prices)
     assert [(u.field, u.new) for u in updates] == [("regular_price", Decimal(1400000))]
 
 
-def test_diff_prices_updates_regular_and_sale_and_skips_large_jumps(monkeypatch):
+def test_diff_prices_updates_regular_and_sale_whatever_the_size(monkeypatch):
     monkeypatch.setattr(settings, "sync_sale_prices", True)
     prices = {
         "a": ShopPrice(Decimal(109900), None),
@@ -77,17 +78,17 @@ def test_diff_prices_updates_regular_and_sale_and_skips_large_jumps(monkeypatch)
         product(id=1, sku="a", regular="100000"),                # regular changes
         product(id=2, sku="b", regular="109900"),                # in sync
         product(id=3, sku="c", regular="1400000"),               # sale appears
-        product(id=4, sku="d", regular="20000"),                 # +449%: skipped
+        product(id=4, sku="d", regular="20000"),                 # +449%: still applied
         product(id=5, sku="e", regular="500000", sale="450000"),  # sale ended: cleared
         product(id=6, sku="zz", regular="1"),                    # not in Rahkaran
     ]
-    updates, skipped = diff_prices(products, prices)
+    updates = diff_prices(products, prices)
     assert [(u.product.id, u.field, u.new) for u in updates] == [
         (1, "regular_price", Decimal(109900)),
         (3, "sale_price", Decimal(1190000)),
+        (4, "regular_price", Decimal(109900)),
         (5, "sale_price", None),
     ]
-    assert [u.product.id for u in skipped] == [4]
 
 
 # --- stock ----------------------------------------------------------------------------
