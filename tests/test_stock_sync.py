@@ -33,8 +33,28 @@ def product(id=1, sku="111", manage_stock=True, stock=0, regular="100000", sale=
 
 def test_site_price_matches_live_site_prices():
     # Verified against the live site: Rahkaran fee (pre-VAT rial) -> site price (toman).
-    assert site_price(Decimal(999090)) == Decimal(109900)
-    assert site_price(Decimal("12727272.727273")) == Decimal(1400000)
+    assert site_price(Decimal(999090)) == Decimal(109900)  # 10%
+    assert site_price(Decimal("12727272.727273")) == Decimal(1400000)  # 10%
+    assert site_price(Decimal(20183486)) == Decimal(2200000)  # 9%
+
+
+def test_site_price_none_when_no_rate_is_round():
+    assert site_price(Decimal(1234567)) is None
+    assert site_price(Decimal(37962963), current=Decimal(4100000)) is None
+
+
+def test_site_price_finer_step_and_exact_match():
+    # Live examples: 5,412,385 * 1.09 = 5,899,499.65 rial -> 589,950 toman (50-toman step).
+    assert site_price(Decimal(5412385)) == Decimal(589950)
+    # Not round at any step, but the site already equals fee * 1.1 to the toman: keep it.
+    assert site_price(Decimal("16426573.2"), current=Decimal(1806923)) == Decimal(1806923)
+    assert site_price(Decimal("16426573.2")) is None
+
+
+def test_site_price_prefers_current_price_when_both_rates_round():
+    # 11,000,000 rial: 10% -> 1,210,000 toman, 9% -> 1,199,000 toman; both round.
+    assert site_price(Decimal(11000000)) == Decimal(1210000)
+    assert site_price(Decimal(11000000), current=Decimal(1199000)) == Decimal(1199000)
 
 
 def test_store_quantity_sums_configured_stores_and_clamps():
@@ -86,9 +106,10 @@ def test_diff_prices_skips_large_jumps_and_zero_fees():
         product(id=5, sku="e", regular=None),      # no price yet -> update
         product(id=6, sku="zz", regular="1"),      # unknown SKU -> nothing
     ]
-    updates, skipped = diff_prices(products, catalog)
+    updates, skipped, unresolved = diff_prices(products, catalog)
     assert [(u.product.id, u.new) for u in updates] == [(1, Decimal(109900)), (5, Decimal(109900))]
     assert [u.product.id for u in skipped] == [4]
+    assert unresolved == []
 
 
 def test_drop_variable_parents():

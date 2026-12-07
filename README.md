@@ -44,7 +44,7 @@ Direct SQL status updates bypass WordPress/WooCommerce status-change hooks. The 
 `app/services/stock_sync.py` keeps WooCommerce stock (and optionally regular prices) in line with Rahkaran. The `lara_sync` Compose service runs it: a Celery worker on the `rahkaran_sync` queue with an embedded beat, separate from the order worker.
 
 - **stock** (every `SYNC_STOCK_INTERVAL_SECONDS`, default 180): for every published product/variation with a SKU and managed stock, reads `GetRemainingQuantityInfo` and sums the stores in `SYNC_STOCK_STORE_IDS` (default `RAHKARAN_INVENTORY_ID`). Negative quantities count as 0; failed lookups are skipped, never zeroed. About 75 s for ~6,000 products.
-- **catalog** (every `SYNC_CATALOG_INTERVAL_SECONDS`, default 900): reads all Rahkaran products (`GetProducts`), caches barcode → productId in `SYNC_STATE_DIR`, and with `SYNC_PRICES=true` sets `regular_price = fee × (1 + SYNC_VAT_RATE) ÷ RAHKARAN_AMOUNT_MULTIPLIER`. Changes larger than `SYNC_MAX_PRICE_CHANGE_RATIO` are skipped and reported. Sale prices are never touched.
+- **catalog** (every `SYNC_CATALOG_INTERVAL_SECONDS`, default 900): reads all Rahkaran products (`GetProducts`), caches barcode → productId in `SYNC_STATE_DIR`, and with `SYNC_PRICES=true` sets `regular_price = fee × (1 + VAT) ÷ RAHKARAN_AMOUNT_MULTIPLIER`. Rahkaran applies 9% or 10% VAT per product and the result is a round number, but the API does not expose the rate, so each rate in `SYNC_VAT_RATES` is tried and the one landing on a step in `SYNC_PRICE_ROUND_RIAL` is used (see `site_price`). Products where no rate gives a round price are reported, not changed. Changes larger than `SYNC_MAX_PRICE_CHANGE_RATIO` are skipped and reported. Sale prices are never touched.
 
 The site SKU is the Rahkaran barcode. Rahkaran handles one request per session at a time, so the sync logs in `SYNC_RAHKARAN_SESSIONS` sessions and spreads the requests over them.
 
@@ -56,7 +56,7 @@ Run one job by hand (dry-run unless `--apply`):
 docker compose --env-file .\Lara_webhook\.env run --rm lara_sync python -m app.services.stock_sync stock
 ```
 
-Price sync is off by default: about 2,350 products' Rahkaran fees imply 9% VAT and about 3,500 imply 10%, and the product record has no tax field, so a single `SYNC_VAT_RATE` would misprice one group.
+Price sync is off by default (`SYNC_PRICES=false`). Prices are read with the cashier register configured by `RAHKARAN_MACHINE_NAME`; a dry-run on live data left 49 differing prices, 15 changes over 50% and 10 products with no round price.
 
 ## Docker Compose from the parent directory
 

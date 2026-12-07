@@ -10,7 +10,8 @@ Two jobs, both driven by Celery beat (``app/tasks/sync.py``):
   updates the ones that differ.
 
 The site SKU is the Rahkaran barcode (``productNumber``). Rahkaran fees are pre-VAT
-rial; site prices are VAT-inclusive toman: ``fee * (1 + SYNC_VAT_RATE) / RAHKARAN_AMOUNT_MULTIPLIER``.
+rial; site prices are VAT-inclusive toman: ``fee * (1 + VAT) / RAHKARAN_AMOUNT_MULTIPLIER``,
+where VAT (9% or 10%) is the rate that gives a round price (see ``site_price``).
 
 Reads come from the WordPress database; writes go through the WooCommerce REST API so
 WooCommerce updates stock status, lookup tables and caches itself. Nothing is written
@@ -92,10 +93,47 @@ def to_decimal(value: Any) -> Decimal | None:
     return result if result.is_finite() else None
 
 
-def site_price(fee: Decimal) -> Decimal:
-    """Pre-VAT rial fee -> VAT-inclusive toman, rounded to a whole toman."""
-    gross = fee * (Decimal(1) + settings.sync_vat_rate) / settings.rahkaran_amount_multiplier
-    return gross.quantize(Decimal(1), rounding=ROUND_HALF_UP)
+def vat_rates() -> list[Decimal]:
+    return [Decimal(x) for x in settings.sync_vat_rates.replace(" ", "").split(",") if x]
+
+
+def site_price(fee: Decimal, current: Decimal | None = None) -> Decimal | None:
+    """Pre-VAT rial fee -> VAT-inclusive toman, or None when no VAT rate gives a round price.
+
+    Rahkaran adds 9% or 10% VAT per product and the result is a round number, but the
+    API does not say which rate applies. For each rounding step in
+    ``SYNC_PRICE_ROUND_RIAL`` (coarsest first), each rate in ``SYNC_VAT_RATES`` is tried;
+    a candidate counts when ``fee * (1 + rate)`` is within
+    ``SYNC_PRICE_ROUND_TOLERANCE_RIAL`` of a multiple of the step. If several count, the
+    one equal to the current site price wins, otherwise the closest (ties: the first
+    rate listed). If no step gives a candidate, a current price that equals either rate
+    to the whole toman is kept as it is.
+    """
+    multiplier = settings.rahkaran_amount_multiplier
+    tolerance = settings.sync_price_round_tolerance_rial
+    rates = vat_rates()
+    for unit in price_round_units():
+        candidates: list[tuple[Decimal, Decimal]] = []  # (deviation, toman price)
+        for rate in rates:
+            gross = fee * (Decimal(1) + rate)
+            rounded = (gross / unit).quantize(Decimal(1), rounding=ROUND_HALF_UP) * unit
+            if rounded > 0 and abs(gross - rounded) <= tolerance:
+                candidates.append((abs(gross - rounded), rounded / multiplier))
+        if candidates:
+            for _, price in candidates:
+                if current is not None and price == current:
+                    return price
+            return min(candidates, key=lambda c: c[0])[1]
+    if current is not None:
+        for rate in rates:
+            exact = (fee * (Decimal(1) + rate) / multiplier).quantize(Decimal(1), rounding=ROUND_HALF_UP)
+            if exact == current:
+                return current
+    return None
+
+
+def price_round_units() -> list[Decimal]:
+    return [Decimal(x) for x in settings.sync_price_round_rial.replace(" ", "").split(",") if x]
 
 
 def store_quantity(rows: Iterable[dict[str, Any]], store_ids: Iterable[int]) -> int:
@@ -137,16 +175,20 @@ def diff_stock(products: Iterable[SiteProduct], quantities: dict[str, int]) -> l
 
 def diff_prices(
     products: Iterable[SiteProduct], catalog: dict[str, CatalogEntry]
-) -> tuple[list[Update], list[Update]]:
-    """Return (updates, skipped_too_large)."""
+) -> tuple[list[Update], list[Update], list[SiteProduct]]:
+    """Return (updates, skipped_too_large, no_round_price)."""
     updates: list[Update] = []
     skipped: list[Update] = []
+    unresolved: list[SiteProduct] = []
     for product in products:
         entry = catalog.get(product.sku)
         if entry is None or entry.fee <= 0:
             continue
-        target = site_price(entry.fee)
         current = product.regular_price
+        target = site_price(entry.fee, current)
+        if target is None:
+            unresolved.append(product)
+            continue
         if current is not None and current == target:
             continue
         update = Update(product, "regular_price", current, target)
@@ -154,7 +196,7 @@ def diff_prices(
             skipped.append(update)
         else:
             updates.append(update)
-    return updates, skipped
+    return updates, skipped, unresolved
 
 
 # --- site (WordPress DB) ------------------------------------------------------
@@ -456,12 +498,17 @@ def run_catalog_sync(session: Session, apply: bool | None = None) -> dict[str, A
         "prices_enabled": settings.sync_prices,
     }
     if settings.sync_prices:
-        updates, skipped = diff_prices(products, catalog)
+        updates, skipped, unresolved = diff_prices(products, catalog)
         report.update(
             price_changes=len(updates),
             price_changes_sample=_sample(updates),
             price_skipped_too_large=len(skipped),
             price_skipped_sample=_sample(skipped),
+            price_no_round_vat=len(unresolved),
+            price_no_round_vat_sample=[
+                {"id": p.id, "sku": p.sku, "fee": str(catalog[p.sku].fee), "site": str(p.regular_price)}
+                for p in unresolved[:SAMPLE_SIZE]
+            ],
             sale_not_below_new_regular=sum(
                 1 for u in updates if u.product.sale_price and u.product.sale_price >= u.new
             ),

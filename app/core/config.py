@@ -49,7 +49,11 @@ class Settings(BaseSettings):
     # Rahkaran stores whose remaining quantity is summed into site stock, e.g. "4,18".
     # Empty means RAHKARAN_INVENTORY_ID only.
     sync_stock_store_ids: str = ""
-    sync_vat_rate: Decimal = Decimal("0.1")
+    # VAT rates Rahkaran may apply; per product the one giving a round price is used.
+    sync_vat_rates: str = "0.1,0.09"
+    # Rounding steps (rial) a VAT-inclusive Rahkaran price lands on, coarsest first.
+    sync_price_round_rial: str = "1000,500"
+    sync_price_round_tolerance_rial: Decimal = Decimal(5)
     sync_concurrency: int = 10
     # Separate Rahkaran logins used in parallel; Rahkaran serializes requests per session.
     sync_rahkaran_sessions: int = 10
