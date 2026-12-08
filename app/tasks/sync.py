@@ -31,7 +31,7 @@ def _run(name: str, runner, manual: bool = False) -> dict[str, Any]:
         cache.set_running(name, {"trigger": trigger, "started_at": datetime.now().astimezone().isoformat(timespec="seconds")})
         try:
             with SessionLocal() as session:
-                report = runner(session)
+                report = runner(session, manual=manual)
         finally:
             cache.set_running(name, None)
     report["trigger"] = trigger

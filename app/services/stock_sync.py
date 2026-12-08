@@ -422,7 +422,11 @@ def _parallel(fn: Callable[[Any], Any], items: list[Any]) -> Iterator[tuple[Any,
 
 
 def resolve_missing(
-    client: RahkaranPool, catalog: dict[str, int], skus: Iterable[str], cache: SyncCache | None = None
+    client: RahkaranPool,
+    catalog: dict[str, int],
+    skus: Iterable[str],
+    cache: SyncCache | None = None,
+    recheck_missing: bool = False,
 ) -> int:
     """Look up site SKUs absent from the catalog by barcode; returns how many were found.
 
@@ -434,6 +438,8 @@ def resolve_missing(
     if cache is not None:
         cached, known_missing = cache.cached_barcodes(missing)
         catalog.update(cached)
+    if recheck_missing:  # manual runs: a product may have just been added in Rahkaran
+        known_missing = set()
     to_ask = [sku for sku in missing if sku not in catalog and sku not in known_missing]
     found: dict[str, int] = {}
     not_found: list[str] = []
@@ -552,7 +558,7 @@ def job_lock(name: str, wait_seconds: float = 0) -> Iterator[bool]:
         yield True
 
 
-def run_catalog_sync(session: Session, apply: bool | None = None) -> dict[str, Any]:
+def run_catalog_sync(session: Session, apply: bool | None = None, manual: bool = False) -> dict[str, Any]:
     apply = settings.sync_apply if apply is None else apply
     started = time.monotonic()
     timings: dict[str, float] = {}
@@ -565,7 +571,7 @@ def run_catalog_sync(session: Session, apply: bool | None = None) -> dict[str, A
         lap("login")
         catalog = build_catalog(client)
         lap("products")
-        found = resolve_missing(client, catalog, (p.sku for p in products), cache)
+        found = resolve_missing(client, catalog, (p.sku for p in products), cache, recheck_missing=manual)
         lap("barcode_lookups")
         cached = cache.save_catalog(catalog)
         report: dict[str, Any] = {
@@ -605,7 +611,7 @@ def run_catalog_sync(session: Session, apply: bool | None = None) -> dict[str, A
     return report
 
 
-def run_stock_sync(session: Session, apply: bool | None = None) -> dict[str, Any]:
+def run_stock_sync(session: Session, apply: bool | None = None, manual: bool = False) -> dict[str, Any]:
     apply = settings.sync_apply if apply is None else apply
     started = time.monotonic()
     products = load_site_products(session)
@@ -616,7 +622,7 @@ def run_stock_sync(session: Session, apply: bool | None = None) -> dict[str, Any
         # Without a cached catalog every SKU is resolved by barcode (slower first run).
         cache = SyncCache()
         catalog = cache.load_catalog()
-        resolve_missing(client, catalog, (p.sku for p in managed), cache)
+        resolve_missing(client, catalog, (p.sku for p in managed), cache, recheck_missing=manual)
         sku_to_product_id = {p.sku: catalog[p.sku] for p in managed if p.sku in catalog}
         quantities, failed = fetch_quantities(client, sku_to_product_id)
     finally:

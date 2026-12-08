@@ -259,6 +259,11 @@ def test_resolve_missing_asks_rahkaran_once_then_uses_the_cache():
     assert catalog == {"a": 1, "b": 2, "c": 3}
     assert pool.asked == ["d"]  # found and known-missing come from the cache; the failure is retried
 
+    pool.asked.clear()
+    catalog = {"a": 1}
+    stock_sync.resolve_missing(pool, catalog, ["a", "b", "c", "x", "d"], cache, recheck_missing=True)
+    assert sorted(pool.asked) == ["d", "x"]  # a manual run asks again about barcodes cached as unknown
+
 
 def test_fetch_products_reads_pages_in_waves_until_a_short_page():
     class Client:
