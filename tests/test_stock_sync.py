@@ -440,14 +440,14 @@ def _wordpress_db():
     session = Session(engine)
     now = datetime(2026, 1, 1)
 
-    def post(id_, post_type, parent=0, status="publish"):
+    def post(id_, post_type, parent=0, status="publish", date=now):
         blank = dict.fromkeys(
             ["post_content", "post_title", "post_excerpt", "post_password", "post_name", "to_ping", "pinged",
              "post_content_filtered", "guid", "post_mime_type"],
             "",
         )
         return WordPressPost(
-            id=id_, post_author=1, post_date=now, post_date_gmt=now, post_modified=now, post_modified_gmt=now,
+            id=id_, post_author=1, post_date=date, post_date_gmt=date, post_modified=date, post_modified_gmt=date,
             post_status=status, comment_status="closed", ping_status="closed", post_parent=parent,
             menu_order=0, post_type=post_type, comment_count=0, **blank,
         )
@@ -480,6 +480,26 @@ def _wordpress_db():
             WooCommerceProductLookup(product_id=product_id, min_price=price, max_price=price, stock_quantity=stock)
         )
     session.add(WordPressTermRelationship(object_id=12, term_taxonomy_id=9))
+
+    from app.models.wordpress import WooCommerceOrderItem, WooCommerceOrderItemMeta
+
+    def order(id_, status, lines, date=now):
+        session.add(post(id_, "shop_order", status=status, date=date))
+        for n, (product_id, variation_id, reduced) in enumerate(lines):
+            item_id = id_ * 10 + n
+            session.add(WooCommerceOrderItem(order_item_id=item_id, order_id=id_, order_item_type="line_item"))
+            meta = {"_product_id": product_id, "_variation_id": variation_id, "_qty": reduced or 1}
+            if reduced is not None:
+                meta["_reduced_stock"] = reduced
+            session.add_all(
+                WooCommerceOrderItemMeta(order_item_id=item_id, meta_key=k, meta_value=str(v)) for k, v in meta.items()
+            )
+
+    order(500, "wc-processing", [(10, 11, 2), (1, 0, 1)])  # variation 11 x2, simple product 1 x1
+    order(501, "wc-on-hold", [(1, 0, 1)])
+    order(502, "wc-completed", [(1, 0, 5)])  # final: Rahkaran has it
+    order(503, "wc-processing", [(1, 0, None)])  # stock was never reduced
+    order(504, "wc-processing", [(1, 0, 4)], date=datetime(2025, 6, 1))  # older than the max age
     session.commit()
     return session
 
@@ -549,3 +569,20 @@ def test_apply_updates_writes_meta_lookup_visibility_and_parents(monkeypatch):
     # var-prices transient, Boom's cached product HTML and the on-sale list are gone
     assert set(options) == {"unrelated", "boomerang_setting", "_transient_product-transient-version"}
     assert options["_transient_product-transient-version"] != "1"  # product caches invalidated
+
+
+def test_diff_stock_subtracts_open_order_reservations():
+    products = [product(id=1, sku="a", stock=5), product(id=2, sku="b", stock=1)]
+    updates = diff_stock(products, {"a": 7, "b": 2}, reserved={1: 2, 2: 9})
+    assert [(u.product.id, u.new) for u in updates] == [(2, 0)]  # a: 7-2=5 unchanged; b: never below 0
+
+
+def test_reserved_by_open_orders_counts_reduced_stock_of_recent_open_orders(monkeypatch):
+    from datetime import datetime
+
+    monkeypatch.setattr(settings, "sync_open_order_statuses", "wc-processing,wc-on-hold")
+    monkeypatch.setattr(settings, "sync_open_order_max_age_days", 30)
+    session = _wordpress_db()
+    assert stock_sync.reserved_by_open_orders(session, now=datetime(2026, 1, 2)) == {11: 2, 1: 2}
+    monkeypatch.setattr(settings, "sync_open_order_statuses", "")
+    assert stock_sync.reserved_by_open_orders(session, now=datetime(2026, 1, 2)) == {}

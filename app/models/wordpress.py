@@ -149,3 +149,25 @@ class WordPressOption(Base):
     option_name: Mapped[str] = mapped_column(String(191), nullable=False, default="", unique=True)
     option_value: Mapped[str] = mapped_column(LongText, nullable=False, default="")
     autoload: Mapped[str] = mapped_column(String(20), nullable=False, default="yes")
+
+
+class WooCommerceOrderItem(Base):
+    """``wp_woocommerce_order_items``: lines of a (legacy, posts-stored) order. Read only."""
+
+    __tablename__ = "wp_woocommerce_order_items"
+
+    order_item_id: Mapped[int] = mapped_column(UnsignedBigInt, primary_key=True, autoincrement=True)
+    order_item_name: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    order_item_type: Mapped[str] = mapped_column(String(200), nullable=False, default="")
+    order_id: Mapped[int] = mapped_column(UnsignedBigInt, nullable=False)
+
+
+class WooCommerceOrderItemMeta(Base):
+    """``wp_woocommerce_order_itemmeta``: ``_product_id``, ``_variation_id``, ``_qty``, ``_reduced_stock``."""
+
+    __tablename__ = "wp_woocommerce_order_itemmeta"
+
+    meta_id: Mapped[int] = mapped_column(UnsignedBigInt, primary_key=True, autoincrement=True)
+    order_item_id: Mapped[int] = mapped_column(UnsignedBigInt, nullable=False)
+    meta_key: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    meta_value: Mapped[str | None] = mapped_column(LongText, nullable=True)

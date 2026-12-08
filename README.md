@@ -48,6 +48,8 @@ Direct SQL status updates bypass WordPress/WooCommerce status-change hooks. The 
 
 The site SKU is the Rahkaran barcode. Requests go 100 products at a time (`SYNC_BATCH_SIZE`); Rahkaran handles one request per session at a time, so the sync logs in `SYNC_RAHKARAN_SESSIONS` sessions and spreads the batches over them.
 
+With `SYNC_RESERVE_OPEN_ORDERS=true` (default off) the stock job subtracts what open site orders took from stock (each line's `_reduced_stock`, orders in `SYNC_OPEN_ORDER_STATUSES`, default `wc-processing,wc-on-hold`, no older than `SYNC_OPEN_ORDER_MAX_AGE_DAYS`, default 30): Lara orders are invoiced in Rahkaran only when completed, so until then Rahkaran still counts those units. Orders are only read, never changed.
+
 Writes go straight into the WordPress database with SQLAlchemy, through the table mappings in `app/models/wordpress.py` (no raw SQL; the mappings never create tables) (`app/services/wc_db_writer.py`): `UPDATE ... CASE` per column, one transaction per 500 products. It sets `_stock`, `_stock_status`, `_regular_price`, `_sale_price`, `_price` in `wp_postmeta`, the `wp_wc_product_meta_lookup` row, the `product_visibility` `outofstock` term, and recomputes variable parents (and deletes their `wc_var_prices` transients). Nothing is written unless `SYNC_APPLY=true`; price sync also needs `SYNC_PRICES=true`. Each run logs a report and writes it to `SYNC_STATE_DIR/last_<job>.json`.
 
 Run one job by hand (dry-run unless `--apply`):

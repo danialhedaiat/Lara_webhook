@@ -5,7 +5,8 @@ ESales services:
 
 * stock: for every published WooCommerce product/variation with a SKU and managed
   stock, reads ESales ``/remainings`` for the stores in ``SYNC_STOCK_STORE_IDS``
-  (Doman 27 + Sana 18), sums them and updates the ones that differ.
+  (Doman 27 + Sana 18), sums them and updates the ones that differ. With
+  ``SYNC_RESERVE_OPEN_ORDERS`` the units held by open site orders are subtracted first.
 * catalog: reads every Rahkaran retail product (barcode -> productId; pages fetched in
   parallel), caches the map in Redis (``app/services/sync_cache.py``) and, when ``SYNC_PRICES`` is on, reads ESales ``/price`` for
   ``SYNC_RETAIL_SHOP_ID`` and updates regular and sale prices that differ.
@@ -32,6 +33,7 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -41,7 +43,12 @@ from sqlalchemy import and_, func, select
 from sqlalchemy.orm import Session, aliased
 
 from app.core.config import settings
-from app.models.wordpress import WordPressPost, WordPressPostMeta
+from app.models.wordpress import (
+    WooCommerceOrderItem,
+    WooCommerceOrderItemMeta,
+    WordPressPost,
+    WordPressPostMeta,
+)
 from app.services.rahkaran import RahkaranClient, RahkaranError
 from app.services.sync_cache import SyncCache
 from app.services.wc_db_writer import apply_updates
@@ -148,13 +155,20 @@ def drop_variable_parents(products: Iterable[SiteProduct], parent_ids: set[int])
     return [p for p in products if not (p.post_type == "product" and p.id in parent_ids)]
 
 
-def diff_stock(products: Iterable[SiteProduct], quantities: dict[str, int]) -> list[Update]:
-    """``quantities``: SKU -> Rahkaran quantity; SKUs missing from it are left alone."""
+def diff_stock(
+    products: Iterable[SiteProduct], quantities: dict[str, int], reserved: dict[int, int] | None = None
+) -> list[Update]:
+    """``quantities``: SKU -> Rahkaran quantity; SKUs missing from it are left alone.
+
+    ``reserved``: product/variation id -> units held by open site orders, subtracted
+    from the Rahkaran quantity (never below 0).
+    """
+    reserved = reserved or {}
     updates = []
     for product in products:
         if not product.manage_stock or product.sku not in quantities:
             continue
-        target = quantities[product.sku]
+        target = max(0, quantities[product.sku] - reserved.get(product.id, 0))
         if product.stock != target:
             updates.append(Update(product, "stock_quantity", product.stock, target))
     return updates
@@ -250,6 +264,60 @@ def load_site_products(session: Session) -> list[SiteProduct]:
 
 
 # --- Rahkaran -------------------------------------------------------------------
+
+
+def open_order_statuses() -> list[str]:
+    return [s.strip() for s in settings.sync_open_order_statuses.split(",") if s.strip()]
+
+
+def reserved_by_open_orders(session: Session, now: datetime | None = None) -> dict[int, int]:
+    """Product/variation id -> units that open orders took from WooCommerce stock.
+
+    Uses each line's ``_reduced_stock`` (set when WooCommerce reduced stock, removed when
+    it restored it), so lines that never touched stock count for nothing. Orders older
+    than ``SYNC_OPEN_ORDER_MAX_AGE_DAYS`` are ignored so a stuck order cannot hold stock
+    forever. Legacy (posts) order storage only; this site has HPOS off.
+    """
+    statuses = open_order_statuses()
+    if not statuses:
+        return {}
+    now = now or datetime.now()
+    item = WooCommerceOrderItem
+    reduced, variation, product = (aliased(WooCommerceOrderItemMeta) for _ in range(3))
+
+    def meta(alias, key):
+        return and_(alias.order_item_id == item.order_item_id, alias.meta_key == key)
+
+    rows = session.execute(
+        select(variation.meta_value, product.meta_value, reduced.meta_value)
+        .select_from(item)
+        .join(WordPressPost, WordPressPost.id == item.order_id)
+        .join(reduced, meta(reduced, "_reduced_stock"))
+        .outerjoin(variation, meta(variation, "_variation_id"))
+        .outerjoin(product, meta(product, "_product_id"))
+        .where(
+            item.order_item_type == "line_item",
+            WordPressPost.post_type == "shop_order",
+            WordPressPost.post_status.in_(statuses),
+            WordPressPost.post_date >= now - timedelta(days=settings.sync_open_order_max_age_days),
+            WordPressPost.post_date <= now + timedelta(days=1),  # some legacy rows have far-future dates
+        )
+    ).all()
+    totals: dict[int, Decimal] = defaultdict(Decimal)
+    for variation_id, product_id, units in rows:
+        target = to_int(variation_id) or to_int(product_id)
+        amount = to_decimal(units)
+        if target and amount and amount > 0:
+            totals[target] += amount
+    return {key: int(value) for key, value in totals.items() if int(value) > 0}
+
+
+def to_int(value: Any) -> int | None:
+    try:
+        number = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return number or None
 
 
 def state_dir() -> Path:
@@ -547,7 +615,9 @@ def run_stock_sync(session: Session, apply: bool | None = None) -> dict[str, Any
     finally:
         client.close()
 
-    updates = diff_stock(managed, quantities)
+    reserved = reserved_by_open_orders(session) if settings.sync_reserve_open_orders else {}
+    updates = diff_stock(managed, quantities, reserved)
+    reserved_ids = {p.id for p in managed if p.sku in quantities and reserved.get(p.id)}
     report: dict[str, Any] = {
         "job": "stock",
         "stores": stock_store_ids(),
@@ -559,6 +629,9 @@ def run_stock_sync(session: Session, apply: bool | None = None) -> dict[str, Any
         "stock_changes": len(updates),
         "to_out_of_stock": sum(1 for u in updates if u.new == 0),
         "back_in_stock": sum(1 for u in updates if (u.old or 0) <= 0 < u.new),
+        "open_orders_reserved": settings.sync_reserve_open_orders,
+        "reserved_products": len(reserved_ids),
+        "reserved_units": sum(reserved[i] for i in reserved_ids),
         "stock_changes_sample": _sample(updates),
     }
     _apply(session, updates, report, apply)

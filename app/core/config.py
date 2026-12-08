@@ -51,6 +51,11 @@ class Settings(BaseSettings):
     # Retail shop whose prices the site uses (ESales /price).
     sync_retail_shop_id: int = 4
     sync_sale_prices: bool = True
+    # Subtract what open site orders already took from stock (their ``_reduced_stock``)
+    # until Rahkaran has invoiced them. Read only: orders are never changed.
+    sync_reserve_open_orders: bool = False
+    sync_open_order_statuses: str = "wc-processing,wc-on-hold"
+    sync_open_order_max_age_days: int = 30
     # Products per ESales /remainings or /price request.
     sync_batch_size: int = 100
     sync_concurrency: int = 10
