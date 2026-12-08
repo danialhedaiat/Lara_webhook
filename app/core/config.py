@@ -62,6 +62,9 @@ class Settings(BaseSettings):
     # Separate Rahkaran logins used in parallel; Rahkaran serializes requests per session.
     sync_rahkaran_sessions: int = 10
     sync_stock_interval_seconds: int = 180
+    # Rahkaran answers a 100-product /remainings batch in ~14 s at night but ~40 s in
+    # business hours, slower still under parallel load; cut-off batches are skipped.
+    sync_stock_timeout_seconds: float = 180.0
     sync_catalog_interval_seconds: int = 900
     sync_products_page_size: int = 500
     sync_state_dir: str = "/tmp/lara_sync"

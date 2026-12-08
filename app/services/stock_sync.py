@@ -603,7 +603,7 @@ def run_stock_sync(session: Session, apply: bool | None = None) -> dict[str, Any
     started = time.monotonic()
     products = load_site_products(session)
     managed = [p for p in products if p.manage_stock]
-    client = RahkaranPool(settings.sync_rahkaran_sessions, timeout=60.0)
+    client = RahkaranPool(settings.sync_rahkaran_sessions, timeout=settings.sync_stock_timeout_seconds)
     try:
         client.login()
         # Without a cached catalog every SKU is resolved by barcode (slower first run).
