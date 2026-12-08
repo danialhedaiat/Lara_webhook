@@ -1,11 +1,10 @@
 import json
 import logging
-from datetime import datetime
 from typing import Any
 
 from celery.signals import beat_init
 
-from app.core.config import settings
+from app.core.config import local_now, settings
 from app.db.session import SessionLocal
 from app.services.stock_sync import job_lock, run_catalog_sync, run_stock_sync
 from app.services.sync_cache import SyncCache
@@ -28,7 +27,7 @@ def _run(name: str, runner, manual: bool = False) -> dict[str, Any]:
             logger.info("Rahkaran %s sync is still running; skipping this %s run", name, trigger)
             return {"job": name, "trigger": trigger, "skipped": "previous run still in progress"}
         cache = SyncCache()
-        cache.set_running(name, {"trigger": trigger, "started_at": datetime.now().astimezone().isoformat(timespec="seconds")})
+        cache.set_running(name, {"trigger": trigger, "started_at": local_now().isoformat(timespec="seconds")})
         try:
             with SessionLocal() as session:
                 report = runner(session, manual=manual)

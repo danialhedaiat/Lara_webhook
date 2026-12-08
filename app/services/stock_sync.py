@@ -42,7 +42,7 @@ import httpx
 from sqlalchemy import and_, func, select
 from sqlalchemy.orm import Session, aliased
 
-from app.core.config import settings
+from app.core.config import local_now, settings
 from app.models.wordpress import (
     WooCommerceOrderItem,
     WooCommerceOrderItemMeta,
@@ -281,7 +281,7 @@ def reserved_by_open_orders(session: Session, now: datetime | None = None) -> di
     statuses = open_order_statuses()
     if not statuses:
         return {}
-    now = now or datetime.now()
+    now = now or local_now().replace(tzinfo=None)  # post_date is naive WordPress local time
     item = WooCommerceOrderItem
     reduced, variation, product = (aliased(WooCommerceOrderItemMeta) for _ in range(3))
 
@@ -527,7 +527,7 @@ def _sample(updates: list[Update]) -> list[dict[str, Any]]:
 
 
 def _write_report(name: str, report: dict[str, Any]) -> None:
-    report["finished_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+    report["finished_at"] = local_now().isoformat(timespec="seconds")
     SyncCache().save_report(name, report)
     with contextlib.suppress(OSError):
         (state_dir() / f"last_{name}.json").write_text(

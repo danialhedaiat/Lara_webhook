@@ -1,5 +1,7 @@
+from datetime import datetime
 from decimal import Decimal
 from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -8,6 +10,9 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
     app_name: str = "Lara Webhook"
     app_env: str = "local"
+    # Time zone for times the service reports or compares with WordPress dates
+    # (WordPress stores post_date in its own time zone, Asia/Tehran here).
+    app_timezone: str = "Asia/Tehran"
 
     db_name: str = "wordpress_db"
     db_user: str = "wordpress_app"
@@ -84,3 +89,8 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
+
+def local_now() -> datetime:
+    """Now in ``APP_TIMEZONE`` (aware), whatever time zone the container runs in."""
+    return datetime.now(ZoneInfo(settings.app_timezone))
