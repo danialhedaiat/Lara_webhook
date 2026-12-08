@@ -17,6 +17,7 @@ error, and the sync carries on asking Rahkaran.
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Iterable
 from typing import Any
@@ -30,6 +31,8 @@ logger = logging.getLogger(__name__)
 CATALOG_KEY = "lara:sync:catalog"
 BARCODE_KEY = "lara:sync:barcode"
 MISSING_PREFIX = "lara:sync:barcode-missing:"
+REPORT_PREFIX = "lara:sync:last:"
+RUNNING_PREFIX = "lara:sync:running:"
 BARCODE_TTL = 24 * 3600
 MISSING_TTL = 6 * 3600
 WRITE_CHUNK = 1000
@@ -103,3 +106,23 @@ class SyncCache:
             pipe.execute()
 
         self._safe("save barcodes", write, None)
+
+    # --- run status (read by the API, written by the lara_sync worker) ------------------
+
+    def save_report(self, job: str, report: dict[str, Any]) -> None:
+        self._safe("save report", lambda: self.client.set(REPORT_PREFIX + job, json.dumps(report, ensure_ascii=False)), None)
+
+    def load_report(self, job: str) -> dict[str, Any] | None:
+        raw = self._safe("load report", lambda: self.client.get(REPORT_PREFIX + job), None)
+        return json.loads(raw) if raw else None
+
+    def set_running(self, job: str, info: dict[str, Any] | None) -> None:
+        key = RUNNING_PREFIX + job
+        if info is None:
+            self._safe("clear running", lambda: self.client.delete(key), None)
+        else:  # expires on its own if the worker dies mid-run
+            self._safe("set running", lambda: self.client.set(key, json.dumps(info), ex=3600), None)
+
+    def running(self, job: str) -> dict[str, Any] | None:
+        raw = self._safe("read running", lambda: self.client.get(RUNNING_PREFIX + job), None)
+        return json.loads(raw) if raw else None

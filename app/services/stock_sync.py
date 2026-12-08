@@ -521,6 +521,8 @@ def _sample(updates: list[Update]) -> list[dict[str, Any]]:
 
 
 def _write_report(name: str, report: dict[str, Any]) -> None:
+    report["finished_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+    SyncCache().save_report(name, report)
     with contextlib.suppress(OSError):
         (state_dir() / f"last_{name}.json").write_text(
             json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -531,17 +533,22 @@ def _write_report(name: str, report: dict[str, Any]) -> None:
 
 
 @contextlib.contextmanager
-def job_lock(name: str) -> Iterator[bool]:
-    """Non-blocking per-job lock; yields False when another run still holds it."""
+def job_lock(name: str, wait_seconds: float = 0) -> Iterator[bool]:
+    """Per-job lock; yields False when another run still holds it after ``wait_seconds``."""
     if fcntl is None:
         yield True
         return
+    deadline = time.monotonic() + wait_seconds
     with open(state_dir() / f"{name}.lock", "w") as handle:
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            yield False
-            return
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    yield False
+                    return
+                time.sleep(2)
         yield True
 
 

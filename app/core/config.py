@@ -65,6 +65,10 @@ class Settings(BaseSettings):
     # Rahkaran answers a 100-product /remainings batch in ~14 s at night but ~40 s in
     # business hours, slower still under parallel load; cut-off batches are skipped.
     sync_stock_timeout_seconds: float = 180.0
+    # Token for POST /sync/rahkaran/{job} (header X-Sync-Token); empty disables the endpoint.
+    sync_trigger_token: str = ""
+    # A manual run waits this long for a scheduled run of the same job to finish.
+    sync_manual_wait_seconds: int = 600
     sync_catalog_interval_seconds: int = 900
     sync_products_page_size: int = 500
     sync_state_dir: str = "/tmp/lara_sync"
