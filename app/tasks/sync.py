@@ -35,6 +35,7 @@ def _run(name: str, runner, manual: bool = False) -> dict[str, Any]:
         finally:
             cache.set_running(name, None)
     report["trigger"] = trigger
+    SyncCache().save_report(name, report)  # the runner saved it before the trigger was known
     logger.info("Rahkaran %s sync (%s): %s", name, trigger, json.dumps(report, ensure_ascii=False))
     return report
 
