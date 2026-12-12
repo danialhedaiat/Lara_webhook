@@ -13,6 +13,9 @@ class Settings(BaseSettings):
     # Time zone for times the service reports or compares with WordPress dates
     # (WordPress stores post_date in its own time zone, Asia/Tehran here).
     app_timezone: str = "Asia/Tehran"
+    # Prometheus metrics port, separate from the API so it is never proxied publicly.
+    # 0 turns it off. Only the API process (lara_webhook) serves it.
+    metrics_port: int = 0
 
     db_name: str = "wordpress_db"
     db_user: str = "wordpress_app"
