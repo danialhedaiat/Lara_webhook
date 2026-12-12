@@ -52,13 +52,18 @@ Manual runs: `POST /sync/rahkaran/{stock|catalog|all}` queues a run next to the 
 
 With `SYNC_RESERVE_OPEN_ORDERS=true` (default off) the stock job subtracts what open site orders took from stock (each line's `_reduced_stock`, orders in `SYNC_OPEN_ORDER_STATUSES`, default `wc-processing,wc-on-hold`, no older than `SYNC_OPEN_ORDER_MAX_AGE_DAYS`, default 30): Lara orders are invoiced in Rahkaran only when completed, so until then Rahkaran still counts those units. Orders are only read, never changed.
 
-Writes go straight into the WordPress database with SQLAlchemy, through the table mappings in `app/models/wordpress.py` (no raw SQL; the mappings never create tables) (`app/services/wc_db_writer.py`): `UPDATE ... CASE` per column, one transaction per 500 products. It sets `_stock`, `_stock_status`, `_regular_price`, `_sale_price`, `_price` in `wp_postmeta`, the `wp_wc_product_meta_lookup` row, the `product_visibility` `outofstock` term, and recomputes variable parents (and deletes their `wc_var_prices` transients). Nothing is written unless `SYNC_APPLY=true`; price sync also needs `SYNC_PRICES=true`. Each run logs a report and writes it to `SYNC_STATE_DIR/last_<job>.json`.
+Writes go straight into the WordPress database with SQLAlchemy, through the table mappings in `app/models/wordpress.py` (no raw SQL; the mappings never create tables) (`app/services/wc_db_writer.py`): `UPDATE ... CASE` per column, one transaction per 500 products. It sets `_stock`, `_stock_status`, `_regular_price`, `_sale_price`, `_price` in `wp_postmeta`, the `wp_wc_product_meta_lookup` row, the `product_visibility` `outofstock` term, and recomputes variable parents (and deletes their `wc_var_prices` transients). Nothing is written unless `SYNC_APPLY=true`; price sync also needs `SYNC_PRICES=true`. `SYNC_ENABLED=false` turns the sync off entirely: scheduled and manual runs are skipped without touching Rahkaran or the database. Each run logs a report and stores the last report per job in Redis (what `/sync/rahkaran/status` and the metrics read), with a copy in `SYNC_STATE_DIR/last_<job>.json`. Report times use `APP_TIMEZONE` (default `Asia/Tehran`).
 
 Run one job by hand (dry-run unless `--apply`):
 
 ```powershell
 docker compose --env-file .\Lara_webhook\.env run --rm lara_sync python -m app.services.stock_sync stock
 ```
+
+## Health and metrics
+
+- `GET /health` checks MySQL and Redis and returns `200 {"status": "ok", ...}` or `503`. Used by the monitoring probe on `https://api.new.larastores.ir/health`.
+- With `METRICS_PORT` set (Compose sets `9101`), the API process serves Prometheus metrics on that port, inside the Docker network only: `lara_http_requests_total` and `lara_http_request_duration_seconds` per route template, and `lara_sync_*` from the last sync reports in Redis. Code: `app/core/metrics.py`. The monitoring stack is in the parent repository's `monitoring/` folder.
 
 ## Docker Compose from the parent directory
 
